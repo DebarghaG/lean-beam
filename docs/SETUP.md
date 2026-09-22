@@ -125,6 +125,8 @@ toolchain, launch that toolchain's server.
 Update or repair Beam through the containing toolchain's distributor. Release builders use the
 [native toolchain build/install interface](TOOLCHAIN_BUNDLING.md#build-and-install).
 
+For optional execution across workers, see [Worker pool](WORKER_POOL.md).
+
 ## Install Beam From This Checkout
 
 The current public distribution path starts from a Lean Beam source checkout. To install a specific

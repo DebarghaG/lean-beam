@@ -15,6 +15,8 @@ structure Options where
   maxUnfinishedRequests : Nat := Admission.defaultOrdinaryLimit
   /-- Tool profile exposed by `tools/list` and accepted by `tools/call`. -/
   toolset : Toolset := .full
+  /-- Owned pool workers observe terminal responses after cancelling a request. -/
+  respondToCancellation : Bool := false
 
 def usage : String :=
   String.intercalate "\n" [
@@ -28,6 +30,7 @@ def usage : String :=
     "--version prints the MCP server version, protocol revision, and available resolved identity paths.",
     "--max-unfinished-requests bounds queued, running, and cancelled-but-unsettled ordinary requests.",
     "--toolset core exposes only the compact authoring toolset (beam_version/sync/update/refresh/run_at/goals/todo/save/close_save/close/drop_workspace).",
+    "--respond-to-cancellation lets owned workers observe completion after cancellation.",
     "Runtime components come exclusively from this installation's recorded target set.",
     "Only curated Lean tools are exposed; raw LSP and broker escape hatches are intentionally absent."
   ]
@@ -48,6 +51,8 @@ partial def parseOptions (opts : Options) : List String → Except String Option
       | none => throw s!"--toolset expects 'full' or 'core', got '{value}'\n\n{usage}"
   | ["--toolset"] =>
       throw s!"--toolset requires a value ('full' or 'core')\n\n{usage}"
+  | "--respond-to-cancellation" :: rest =>
+      parseOptions { opts with respondToCancellation := true } rest
   | "-h" :: _ | "--help" :: _ =>
       throw usage
   | arg :: _ =>

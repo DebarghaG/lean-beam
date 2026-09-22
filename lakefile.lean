@@ -146,10 +146,17 @@ target beamInstallerPolicy (pkg) : Unit := do
     inputBinFile (pkg.dir / file)
   return (Job.collectArray inputs).map fun _ => ()
 
+target beamPoolWatchObj (pkg) : FilePath := do
+  let srcFile := pkg.dir / "Beam" / "Native" / "pool_watch.c"
+  let oFile := pkg.buildDir / "native" / "pool_watch.o"
+  let srcTarget ← inputTextFile srcFile
+  buildFileAfterDep oFile srcTarget fun srcFile => do
+    compileO oFile srcFile #["-I", (← getLeanIncludeDir).toString, "-fPIC"]
+
 lean_lib Beam where
   defaultFacets := #[`shared]
   extraDepTargets := #[`beamInstallerPolicy]
-  moreLinkObjs := #[beamControlDirObj, beamProcessJobObj]
+  moreLinkObjs := #[beamControlDirObj, beamProcessJobObj, beamPoolWatchObj]
 
 lean_lib BeamTest where
   srcDir := "tests/lean"

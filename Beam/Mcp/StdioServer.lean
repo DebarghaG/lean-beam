@@ -101,13 +101,17 @@ private structure Coordinator where
   routing : Std.Mutex RoutingState
   output : Beam.Mcp.StdioOutput.Writer
   limits : Admission.Limits
+  /-- Deliver the terminal response even after client cancellation (owned pool workers). -/
+  respondToCancellation : Bool := false
 
-private def Coordinator.create (limits : Admission.Limits) : IO Coordinator := do
+private def Coordinator.create (limits : Admission.Limits) (respondToCancellation : Bool := false) :
+    IO Coordinator := do
   pure {
     state := ← ServerState.create
     routing := ← Std.Mutex.new {}
     output := ← Beam.Mcp.StdioOutput.start writeFrame
     limits
+    respondToCancellation
   }
 
 private def Coordinator.validateReplyId (coordinator : Coordinator) (id : Json) : IO Unit := do
@@ -448,7 +452,10 @@ private def Coordinator.finishRequest
             respondWithinLimit request.output request.id response
             set { current with phase := .completed }
         | .clientCancelled =>
-            request.output.release
+            if coordinator.respondToCancellation then
+              respondWithinLimit request.output request.id response
+            else
+              request.output.release
             set { current with phase := .completed }
         | .completed => pure ()
     traceMcpSafely s!"terminal response ready id={request.id.label}"
@@ -815,9 +822,10 @@ private def Coordinator.handleIncoming
   | .notification notification =>
       coordinator.handleNotification notification
 
-partial def runStdio (opts : Options) (limits : Admission.Limits := {}) : IO Unit := do
+partial def runStdio (opts : Options) (limits : Admission.Limits := {})
+    (respondToCancellation : Bool := false) : IO Unit := do
   let stdin ← IO.getStdin
-  let coordinator ← Coordinator.create limits
+  let coordinator ← Coordinator.create limits respondToCancellation
   let readerDone : IO.Promise (Except IO.Error Unit) ← IO.Promise.new
   let rec loop : IO Unit := do
     let input ← stdin.getLine

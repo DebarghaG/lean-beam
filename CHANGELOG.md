@@ -21,6 +21,8 @@ This project keeps a lightweight, reverse-chronological changelog. Dates use `YY
 
 ### Added
 
+- Optional Lean worker pools use the existing CLI/MCP requests and continuation handles.
+  Source edits and module saves transfer automatically into private worker workspaces.
 - Antigravity (`agy`) skill installation, MCP registration (`--agy`, `--agy-mcp`,
   `--agy-home`, `BEAM_AGY_HOME`), and `lean-beam doctor clients agy` inspection.
   Registration updates `mcp_config.json` atomically, preserves user settings, refuses

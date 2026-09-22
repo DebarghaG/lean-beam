@@ -46,5 +46,6 @@ def main (args : List String) : IO Unit := do
     IO.println (← readIdentity installation).text
     return
   Server.runStdio (serverOptions installation opts.toolset) { ordinary := opts.maxUnfinishedRequests }
+    (respondToCancellation := opts.respondToCancellation)
 
 end Beam.Mcp.Application

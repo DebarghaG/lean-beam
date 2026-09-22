@@ -12,6 +12,11 @@ This page summarizes current capabilities and limitations. Pre-stable compatibil
 in [Compatibility Policy](COMPATIBILITY.md). Exact tool and checkpoint contracts live in
 [MCP](MCP.md) and [Sync and diagnostics](SYNC_AND_DIAGNOSTICS.md).
 
+An optional [worker pool](WORKER_POOL.md) routes existing CLI/MCP requests across prepared Lean
+workers. Source edits and module saves transfer automatically into private worker workspaces.
+It requires a single gateway; automatic scaling, gateway failover, and live handle migration are
+not implemented.
+
 ## Current Scope
 
 ### Core Lean Surface

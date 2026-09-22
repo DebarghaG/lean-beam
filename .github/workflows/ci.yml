@@ -281,6 +281,13 @@ jobs:
       - name: Beam Fast Test
         run: bash tests/test-beam-fast.sh
 
+      - name: Lean Worker Pool
+        if: runner.os == 'Linux'
+        run: |
+          python3 tests/test-beam-pool.py
+          python3 tests/test-beam-pool-tapis.py
+          python3 tests/test-beam-pool-integration.py
+
       - name: Retain test failure evidence
         if: always()
         uses: ./.github/actions/test-evidence
