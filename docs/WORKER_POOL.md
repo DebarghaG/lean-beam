@@ -71,6 +71,23 @@ A workspace that no worker holds yet goes to the free worker that would evict le
 would evict least even when that worker is busy. That avoids evicting a workspace still in use in a
 small pool, but in a large pool every new agent then queues behind the same worker.
 
+## Sharing one workspace per worker
+
+Each agent normally gets its own workspace on a worker, with its own Lean server that imports the
+project's dependencies again. Start workers with `--shared-workspace` to serve every agent from one
+workspace and one Lean server per worker. Each agent's files are placed in it under their own names
+(`Proof.lean` becomes `Proof_<tag>.lean`), so an extra agent costs only its own file. A revision may
+change only Lean source files that no other module imports; a revision that changes anything else is
+rejected. Raise the workers' `--max-contexts` to keep more agents per worker, set the gateway's
+`--affinity-contexts` to the same number, and use `--slots 2` so that a short probe can run beside
+another agent's load:
+
+```bash
+scripts/beam-pool worker --root /path/to/project --listen 127.0.0.1:9001 \
+  --shared-workspace --max-contexts 9 --slots 2
+scripts/beam-pool serve --worker 127.0.0.1:9001 --affinity-contexts 9
+```
+
 For many agents per gateway, raise `--max-revisions` (project revisions the gateway keeps, at least
 one per active agent; default 256) and, if needed, `--max-connections` (concurrent client
 connections, one per queued or running request; default 512).

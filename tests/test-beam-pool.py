@@ -20,7 +20,7 @@ from scripts.beam_pool.protocol import Failure, canonical, fields
 from scripts.beam_pool.transport import RpcServer, rpc, read_frame
 from scripts.beam_pool.worker import Worker
 from scripts.beam_pool.revisions import Revisions
-from scripts.beam_pool.workspace import Workspace
+from scripts.beam_pool.workspace import SharedView, Workspace
 
 TOKEN = "pool-test-capability-0001"
 
@@ -839,6 +839,38 @@ class RevisionTest(unittest.TestCase):
             a.apply({})
             self.assertEqual(a.source("Nested/Proof.lean", "original").read_text(), "original")
 
+    def test_shared_workspace_gives_each_client_its_own_files(self):
+        with tempfile.TemporaryDirectory(prefix="beam-pool-shared-test-") as temporary:
+            base = Path(temporary) / "base"
+            (base / "Nested").mkdir(parents=True)
+            (base / "Nested/Proof.lean").write_text("original")
+            shared = Workspace(Path(temporary) / "shared", base, self.store)
+            a, b = SharedView(shared, "Aa"), SharedView(shared, "Ab")
+            self.assertEqual(a.mcp_path("Nested/Proof.lean"), "Nested/Proof_Aa.lean")
+            self.assertEqual(a.client_path("Nested/Proof_Aa.lean"), "Nested/Proof.lean")
+            self.assertEqual(a.client_path("Other.lean"), "Other.lean")
+            self.assertEqual(a.root, b.root)
+            # Unchanged files are placed from the base on first use, under the client's own name.
+            self.assertEqual(b.source("Nested/Proof.lean", "original"), shared.root / "Nested/Proof_Ab.lean")
+            edited = self.put(b"edited")
+            a.apply({"Nested/Proof.lean": edited, "New.lean": edited})
+            self.assertEqual(a.source("Nested/Proof.lean", "edited").read_text(), "edited")
+            self.assertEqual((shared.root / "New_Aa.lean").read_text(), "edited")
+            self.assertEqual((base / "Nested/Proof.lean").read_text(), "original")
+            self.assertEqual(b.source("Nested/Proof.lean", "original").read_text(), "original")
+            with self.assertRaises(Failure):
+                b.source("Nested/Proof.lean", "edited")
+            # Back to the base version, then a deleted file, then retirement removes only this client's files.
+            a.apply({"New.lean": edited})
+            self.assertEqual(a.source("Nested/Proof.lean", "original").read_text(), "original")
+            a.apply({"Nested/Proof.lean": None})
+            self.assertFalse((shared.root / "Nested/Proof_Aa.lean").exists())
+            self.assertFalse((shared.root / "New_Aa.lean").exists())
+            with self.assertRaises(Failure):
+                a.apply({"lakefile.toml": edited})
+            a.close()
+            self.assertFalse(any(path.name.endswith("_Aa.lean") for path in shared.root.rglob("*.lean")))
+            self.assertTrue((shared.root / "Nested/Proof_Ab.lean").exists())
 
 
 if __name__ == "__main__":
