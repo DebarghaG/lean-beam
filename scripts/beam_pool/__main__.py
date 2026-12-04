@@ -59,8 +59,18 @@ def parser() -> argparse.ArgumentParser:
     pool.add_argument("--per-group", type=positive, default=64)
     pool.add_argument("--max-handles", type=positive, default=4096)
     pool.add_argument("--max-project-bytes", type=positive, default=1024 * 1024 * 1024)
+    pool.add_argument("--max-connections", type=positive, default=512,
+                      help="concurrent client connections; every request in flight or queued holds one")
+    pool.add_argument("--max-revisions", type=positive, default=256,
+                      help="project revisions the gateway keeps; each active agent needs at least one")
     pool.add_argument("--timeout", type=positive, default=120)
     pool.add_argument("--handle-ttl", type=positive, default=900)
+    pool.add_argument("--affinity-contexts", type=positive, metavar="N",
+                      help="keep each agent on the worker that holds its workspace; N is the workers' "
+                           "--max-contexts (off by default)")
+    pool.add_argument("--affinity-place", choices=("free", "best"), default="free",
+                      help="with --affinity-contexts, where a workspace no worker holds goes: the free worker that "
+                           "evicts least (free), or the worker that evicts least, waiting for it if busy (best)")
     status = sub.add_parser("status", help="show worker availability and pool counters")
     status.add_argument("--endpoint", type=endpoint, default=("127.0.0.1", 9000))
     attachment = sub.add_parser("attach", help="bind ordinary Beam CLI/MCP to a verified pool snapshot")
@@ -99,8 +109,11 @@ async def main(args: argparse.Namespace) -> None:
             raise Failure("invalidParams", "supply at least one --worker or --worker-dns")
         service = Pool(args.worker, token, dns=args.worker_dns, max_queue=args.max_queue,
                        per_group=args.per_group, timeout=args.timeout, max_handles=args.max_handles,
-                       handle_ttl=args.handle_ttl, max_project_bytes=args.max_project_bytes)
-    server = RpcServer(service.dispatch, token)
+                       handle_ttl=args.handle_ttl, max_project_bytes=args.max_project_bytes,
+                       affinity_contexts=args.affinity_contexts or 0, affinity_place=args.affinity_place,
+                       max_revisions=args.max_revisions)
+    server = (RpcServer(service.dispatch, token, max_connections=args.max_connections)
+              if args.command == "serve" else RpcServer(service.dispatch, token))
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)

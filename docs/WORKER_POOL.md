@@ -51,6 +51,30 @@ first use, and matching workspaces share the same file.
 `scripts/beam-pool status` shows available workers, queued requests, and retained handles.
 Use `--help` on each command for limits and endpoint options.
 
+## Keeping agents on one worker
+
+By default a request goes to the least busy worker, so an agent's requests move between workers and
+each of them has to load that agent's workspace. Start the gateway with `--affinity-contexts 4`, the
+workers' `--max-contexts`, to keep each agent on the worker that already holds its workspace:
+
+```bash
+scripts/beam-pool serve --worker 127.0.0.1:9001 --worker 127.0.0.1:9002 --affinity-contexts 4
+```
+
+A request waits while that worker is busy, so concurrent probes from one agent share its slots instead
+of using idle workers. An agent moves when its worker is lost, restarts, or fails to serve its
+workspace. The gateway infers what workers hold from what it sent them; a wrong number only makes
+some choices worse. This is experimental and off by default.
+
+A workspace that no worker holds yet goes to the free worker that would evict least
+(`--affinity-place free`, the default). With `--affinity-place best` it waits for the worker that
+would evict least even when that worker is busy. That avoids evicting a workspace still in use in a
+small pool, but in a large pool every new agent then queues behind the same worker.
+
+For many agents per gateway, raise `--max-revisions` (project revisions the gateway keeps, at least
+one per active agent; default 256) and, if needed, `--max-connections` (concurrent client
+connections, one per queued or running request; default 512).
+
 ## Containers
 
 The image includes a pinned Mathlib environment. Attach a matching copy on the agent machine,
