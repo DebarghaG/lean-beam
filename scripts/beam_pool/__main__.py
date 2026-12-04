@@ -49,6 +49,9 @@ def parser() -> argparse.ArgumentParser:
     worker.add_argument("--timeout", type=positive, default=60)
     worker.add_argument("--max-handles", type=positive, default=4096)
     worker.add_argument("--max-contexts", type=positive, default=4)
+    worker.add_argument("--shared-workspace", action="store_true",
+                        help="serve every context from one workspace (one Lean server per worker); revisions may "
+                             "change only Lean source files that no other module imports")
     worker.add_argument("--max-project-bytes", type=positive, default=1024 * 1024 * 1024)
     worker.add_argument("--idle-ttl", type=positive, default=1800)
     worker.add_argument("--warm-file", action="append", default=[])
@@ -104,7 +107,8 @@ async def main(args: argparse.Namespace) -> None:
     if args.command == "worker":
         service = Worker(args.root, args.mcp, args.lean, args.plugin, slots=args.slots,
                          timeout=args.timeout, max_handles=args.max_handles, idle_ttl=args.idle_ttl,
-                         max_contexts=args.max_contexts, max_project_bytes=args.max_project_bytes)
+                         max_contexts=args.max_contexts, max_project_bytes=args.max_project_bytes,
+                         shared_workspace=args.shared_workspace)
     else:
         if not args.worker and not args.worker_dns:
             raise Failure("invalidParams", "supply at least one --worker or --worker-dns")

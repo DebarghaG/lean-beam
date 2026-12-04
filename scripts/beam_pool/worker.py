@@ -17,7 +17,7 @@ from .protocol import (Failure, Snapshot, boolean, canonical, digest_file, field
                        string)
 from .transport import Emit
 from .revisions import Revision, Revisions
-from .workspace import Workspace
+from .workspace import SharedView, Workspace
 
 
 @dataclass(eq=False)
@@ -41,6 +41,11 @@ class Retained:
     source: str
 
 
+def mcp_path(view, path: str) -> str:
+    """The name lean-beam-mcp knows a client's file by (its own name inside a shared workspace)."""
+    return view.mcp_path(path) if isinstance(view, SharedView) else path
+
+
 async def file_io(function, *args):
     # Cancellation cannot detach a filesystem writer from its owning context.
     task = asyncio.create_task(asyncio.to_thread(function, *args))
@@ -55,7 +60,7 @@ class Worker:
     def __init__(self, root: Path, mcp: Path, lean: Path, plugin: Path, *, slots: int = 1,
                  timeout: float = 60, max_handles: int = 4096, idle_ttl: float = 1800,
                  cancel_grace: float = 3, max_contexts: int = 4,
-                 max_project_bytes: int = 1024 * 1024 * 1024):
+                 max_project_bytes: int = 1024 * 1024 * 1024, shared_workspace: bool = False):
         self.paths = root, mcp, lean, plugin
         self.prepared = False
         self.cancel_grace = cancel_grace
@@ -63,6 +68,8 @@ class Worker:
         self.generation = uuid.uuid4().hex
         self.mcp: Mcp | None = None
         self.max_contexts, self.max_project_bytes = max_contexts, max_project_bytes
+        # One workspace for every context: one Lean server per worker instead of one per context.
+        self.shared_workspace, self.shared = shared_workspace, None
         self.contexts: dict[tuple[str, str], Context] = {}
         self.context_lock = asyncio.Lock()
         self.active_revisions: Counter[str] = Counter()
@@ -99,6 +106,9 @@ class Worker:
         if self.projects is None:
             self.projects = Revisions(max_bytes=self.max_project_bytes, ttl=self.idle_ttl)
             self.workspaces = tempfile.TemporaryDirectory(prefix="beam-pool-workspaces-")
+        if self.shared_workspace and self.shared is None:
+            self.shared = await file_io(Workspace, Path(self.workspaces.name) / "shared", self.snapshot.root,
+                                        self.projects)
         self.mcp = Mcp(self.command, str(self.snapshot.root), self.slots, drain_on_cancel=True)
         await self.mcp.start()
         if self.maintenance is None:
@@ -157,8 +167,16 @@ class Worker:
         self.contexts.pop((context.group, context.environment), None)
         self.handles = {key: h for key, h in self.handles.items() if h.context is not context}
         old = self.mcp
-        task = asyncio.create_task(old.call("lean_drop_workspace", {
-            "workspace": {"root": str(context.view.root)}}))
+        if isinstance(context.view, SharedView):
+            # Close only this context's documents; the shared workspace and its server stay up.
+            async def close_documents() -> None:
+                for path in list(context.versions):
+                    await old.call("lean_close", {"workspace": {"root": str(context.view.root)},
+                                                  "path": context.view.mcp_path(path)})
+            task = asyncio.create_task(close_documents())
+        else:
+            task = asyncio.create_task(old.call("lean_drop_workspace", {
+                "workspace": {"root": str(context.view.root)}}))
         self.retirements.add(task)
 
         def finished(task: asyncio.Task) -> None:
@@ -198,8 +216,11 @@ class Worker:
                     if not idle:
                         raise Failure("resourceExhausted", "worker workspace budget reached; release branches")
                     await self.drop_context(min(idle, key=lambda c: c.touched))
-                root = Path(self.workspaces.name) / uuid.uuid4().hex
-                view = await file_io(Workspace, root, self.snapshot.root, self.projects)
+                if self.shared is not None:
+                    view = SharedView(self.shared, "A" + uuid.uuid4().hex[:12])
+                else:
+                    root = Path(self.workspaces.name) / uuid.uuid4().hex
+                    view = await file_io(Workspace, root, self.snapshot.root, self.projects)
                 context = Context(view, revision.group, revision.environment, revision.identity)
                 self.contexts[key] = context
             context.users += 1
@@ -223,7 +244,8 @@ class Worker:
                 raw = reply["result"].get("next_handle")
                 if raw is not None:
                     release = asyncio.create_task(old.call("lean_release", {
-                        "workspace": {"root": str(selected[0].view.root)}, "path": path, "handle": raw}))
+                        "workspace": {"root": str(selected[0].view.root)},
+                        "path": mcp_path(selected[0].view, path), "handle": raw}))
                     release.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
                     await asyncio.shield(release)
                     self.handles.pop(canonical(raw), None)
@@ -238,7 +260,7 @@ class Worker:
         previous = context.versions.get(path)
         if previous is None or previous[0] != source:
             result = await self.mcp.call("lean_sync", {
-                "workspace": {"root": str(context.view.root)}, "path": path}, emit)
+                "workspace": {"root": str(context.view.root)}, "path": mcp_path(context.view, path)}, emit)
             context.versions[path] = source, natural(result, "version")
             if previous is not None:
                 self.handles = {k: h for k, h in self.handles.items()
@@ -359,7 +381,7 @@ class Worker:
             version = await self.sync(context, path, source, emit) if not retained else None
             if asyncio.current_task().cancelling():
                 raise asyncio.CancelledError  # A cancelled sync must not start a tactic afterward.
-            params = {"workspace": {"root": str(context.view.root)}, "path": path}
+            params = {"workspace": {"root": str(context.view.root)}, "path": mcp_path(context.view, path)}
             if op == "warm":
                 result = {"version": version}
             else:
@@ -374,6 +396,8 @@ class Worker:
                     name = "lean_release"
                     params.update(handle=args["handle"])
                 result = await old.call(name, params, emit)
+                if isinstance(context.view, SharedView) and isinstance(result.get("path"), str):
+                    result["path"] = context.view.client_path(result["path"])
             if source is not None:
                 await file_io(context.view.source, path, source)
             if generation != self.generation:
