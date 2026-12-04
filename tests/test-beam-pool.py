@@ -490,6 +490,257 @@ class SchedulingTest(unittest.IsolatedAsyncioTestCase):
             await server.close()
 
 
+class AffinityCase(unittest.IsolatedAsyncioTestCase):
+    """Two one-slot workers that record which of them ran each request."""
+    workers, contexts, place = 2, 2, "best"
+
+    async def asyncSetUp(self):
+        self.gate = asyncio.Event()
+        self.ran = []                                   # (worker, text) in start order
+        self.generations = [f"g{i}" for i in range(self.workers)]
+        self.reported_busy = [0] * self.workers
+        self.ready = [True] * self.workers
+        self.broken: dict[int, str] = {}                # worker -> failure code
+        self.servers, endpoints = [], []
+        for index in range(self.workers):
+            async def dispatch(op, args, emit, index=index):
+                if op == "info":
+                    return dict(snapshot="s", runtime="r", generation=self.generations[index], slots=1,
+                                busy=self.reported_busy[index], handles=0, ready=self.ready[index],
+                                completed=0, failures=0, restarts=0)
+                if op == "publish":
+                    wire = {k: v for k, v in args.items() if k != "generation"}
+                    return {"revision": hashlib.sha256(canonical(wire)).hexdigest(), "missing": []}
+                text = args.get("text", op)
+                self.ran.append((index, text))
+                if index in self.broken:
+                    raise Failure(self.broken[index], "fixture failure")
+                if text.startswith("block"):
+                    await self.gate.wait()
+                result = {"success": True, "next_handle": None}
+                if args.get("store") or op == "runWith":
+                    result["next_handle"] = {"id": len(self.ran)}
+                return {"generation": self.generations[index], "result": result}
+            server = RpcServer(dispatch, TOKEN)
+            endpoints.append(await server.start("127.0.0.1", 0))
+            self.servers.append(server)
+        self.pool = Pool(endpoints, TOKEN, timeout=10, affinity_contexts=self.contexts, affinity_place=self.place)
+        await self.pool.start()
+        self.gateway = RpcServer(self.pool.dispatch, TOKEN)
+        self.address = await self.gateway.start("127.0.0.1", 0)
+        self.order = [self.pool.peers[e] for e in endpoints]
+
+    async def asyncTearDown(self):
+        self.gate.set()
+        await self.gateway.close()
+        await self.pool.close()
+        for server in self.servers:
+            await server.close()
+
+    async def run_at(self, text, group, *, store=False, files=None):
+        revision = self.pool.projects.publish({"snapshot": "s", "group": group, "sequence": 1,
+                                               "files": files or {}})["revision"]
+        return await rpc(self.address, TOKEN, "runAt", {
+            "snapshot": "s", "path": "Proof.lean", "line": 0, "character": 0, "text": text,
+            "source": "fixture", "store": store, "group": group, "revision": revision})
+
+    async def until(self, condition):
+        async with asyncio.timeout(5):
+            while not condition():
+                await asyncio.sleep(.005)
+
+    def worker_of(self, text):
+        return next(w for w, t in self.ran if t == text)
+
+
+class AffinityTest(AffinityCase):
+    """Agents stay on the worker that holds their workspace when --affinity-contexts is set."""
+
+    async def test_agent_stays_on_one_worker_while_another_is_idle(self):
+        for i in range(6):
+            await self.run_at(f"p{i}", "a")
+        self.assertEqual({w for w, _ in self.ran}, {self.ran[0][0]})
+
+    async def test_agents_spread_over_workers(self):
+        await self.run_at("a0", "a")
+        await self.run_at("b0", "b")
+        self.assertNotEqual(self.worker_of("a0"), self.worker_of("b0"))
+        await self.run_at("a1", "a")
+        await self.run_at("b1", "b")
+        self.assertEqual(self.worker_of("a0"), self.worker_of("a1"))
+        self.assertEqual(self.worker_of("b0"), self.worker_of("b1"))
+
+    async def test_probe_waits_for_its_busy_worker_and_does_not_block_others(self):
+        first = asyncio.create_task(self.run_at("block", "a"))
+        await self.until(lambda: self.ran)
+        second = asyncio.create_task(self.run_at("second", "a"))
+        await self.until(lambda: self.pool.queued == 1)
+        await self.run_at("other", "b")                 # the idle worker still serves other agents
+        self.assertEqual([t for _, t in self.ran], ["block", "other"])
+        self.gate.set()
+        await asyncio.gather(first, second)
+        self.assertEqual(self.worker_of("second"), self.worker_of("block"))
+
+    async def test_new_agent_waits_rather_than_evicting_from_an_idle_full_worker(self):
+        # Fill worker x with two agents and y with one, then keep y busy. A new agent belongs on y,
+        # which has room, even though x is idle.
+        for g in ("a", "b", "c"):
+            await self.run_at(g, g)
+        counts = [len(p.workspaces) for p in self.order]
+        self.assertEqual(sorted(counts), [1, 2])
+        roomy = counts.index(1)
+        owner = next(g for g in ("a", "b", "c") if self.worker_of(g) == roomy)
+        blocked = asyncio.create_task(self.run_at("block", owner))
+        await self.until(lambda: ("block" in [t for _, t in self.ran]))
+        new = asyncio.create_task(self.run_at("new", "d"))
+        await self.until(lambda: self.pool.queued == 1)
+        self.assertNotIn("new", [t for _, t in self.ran])
+        self.gate.set()
+        await asyncio.gather(blocked, new)
+        self.assertEqual(self.worker_of("new"), roomy)
+
+    async def test_full_workers_give_up_the_stalest_workspace(self):
+        for g in ("a", "b", "c", "d"):                  # two workspaces on each of two workers
+            await self.run_at(g, g)
+        for g in ("b", "c", "d"):                       # a is now the stalest
+            await self.run_at(g + "1", g)
+        await self.run_at("e", "e")
+        self.assertEqual(self.worker_of("e"), self.worker_of("a"))
+        self.assertFalse(any(any(k[0] == "a" for k in p.workspaces) for p in self.order))
+
+    async def test_restarted_worker_is_not_assumed_to_hold_anything(self):
+        await self.run_at("a0", "a")
+        home = self.ran[0][0]
+        self.generations[home] = "restarted"
+        await self.until(lambda: self.order[home].info.get("generation") == "restarted")
+        self.assertFalse(any(p.holds(w) for p in self.order for w in list(p.workspaces)))
+        await self.run_at("a1", "a")
+        self.assertEqual(sum(p.holds(w) for p in self.order for w in p.workspaces), 1)
+
+    async def test_agent_moves_when_its_worker_is_not_ready(self):
+        await self.run_at("a0", "a")
+        home = self.ran[0][0]
+        self.ready[home] = False
+        await self.until(lambda: not self.order[home].info["ready"])
+        await self.run_at("a1", "a")
+        self.assertEqual(self.worker_of("a1"), 1 - home)
+
+    async def test_agent_moves_off_a_worker_that_cannot_serve_it(self):
+        await self.run_at("a0", "a")
+        home = self.ran[0][0]
+        self.broken[home] = "internalError"
+        with self.assertRaises(Failure):
+            await self.run_at("a1", "a")
+        await self.run_at("a2", "a")                    # one failure, then elsewhere
+        self.assertEqual(self.worker_of("a2"), 1 - home)
+        await self.run_at("new", "b")                   # and nobody new is sent to it
+        self.assertEqual(self.worker_of("new"), 1 - home)
+
+    async def test_proof_errors_and_deadlines_do_not_move_an_agent(self):
+        await self.run_at("a0", "a")
+        home = self.ran[0][0]
+        self.broken[home] = "deadlineExceeded"
+        with self.assertRaises(Failure):
+            await self.run_at("a1", "a")
+        del self.broken[home]
+        await self.run_at("a2", "a")
+        self.assertEqual(self.worker_of("a2"), home)
+
+    async def test_worker_still_draining_is_not_sent_work(self):
+        await self.run_at("a0", "a")
+        home = self.ran[0][0]
+        self.reported_busy[home] = 1                    # the worker is busy, the gateway sent nothing
+        await self.until(lambda: self.order[home].draining())
+        waiting = asyncio.create_task(self.run_at("a1", "a"))
+        await self.until(lambda: self.pool.queued == 1)
+        self.assertNotIn("a1", [t for _, t in self.ran])
+        self.reported_busy[home] = 0
+        await waiting
+        self.assertEqual(self.worker_of("a1"), home)
+
+    async def test_changed_build_artifacts_are_a_different_workspace(self):
+        await self.run_at("a0", "a")
+        digest = hashlib.sha256(b"x").hexdigest()
+        self.pool.projects.blob(digest).write_bytes(b"x")
+        self.pool.projects.blobs[digest] = (1, time.monotonic())
+        await self.run_at("a1", "a", files={".lake/build/lib/lean/Dep.olean": digest})
+        keys = [k for p in self.order for k in p.workspaces]
+        self.assertEqual(len([k for k in keys if k[0] == "a"]), 2)
+
+    async def test_continuations_stay_with_their_owner_and_keep_it_fresh(self):
+        handle = (await self.run_at("a0", "a", store=True))["result"]["next_handle"]
+        home = self.ran[0][0]
+        before = dict(self.order[home].workspaces)
+        await rpc(self.address, TOKEN, "runWith", {"handle": handle, "text": "more", "linear": False,
+                                                   "source": "fixture", "group": "a"})
+        self.assertEqual(self.worker_of("more"), home)
+        self.assertGreater(list(self.order[home].workspaces.values())[-1], list(before.values())[-1])
+
+
+class FreePlacementTest(AffinityCase):
+    """--affinity-place free (the default): a workspace no worker holds goes to a free worker, never waits for a
+    busy one."""
+    place = "free"
+
+    async def test_new_agent_takes_the_idle_worker_that_evicts_least(self):
+        # As in the "best" test: x holds two agents, y one and is busy. Now the new agent takes x at once.
+        for g in ("a", "b", "c"):
+            await self.run_at(g, g)
+        counts = [len(p.workspaces) for p in self.order]
+        roomy = counts.index(1)
+        owner = next(g for g in ("a", "b", "c") if self.worker_of(g) == roomy)
+        blocked = asyncio.create_task(self.run_at("block", owner))
+        await self.until(lambda: ("block" in [t for _, t in self.ran]))
+        await self.run_at("new", "d")
+        self.assertEqual(self.worker_of("new"), 1 - roomy)
+        self.gate.set()
+        await blocked
+
+    async def test_agent_still_waits_for_the_worker_that_holds_it(self):
+        first = asyncio.create_task(self.run_at("block", "a"))
+        await self.until(lambda: self.ran)
+        second = asyncio.create_task(self.run_at("second", "a"))
+        await self.until(lambda: self.pool.queued == 1)
+        self.gate.set()
+        await asyncio.gather(first, second)
+        self.assertEqual(self.worker_of("second"), self.worker_of("block"))
+
+    async def test_new_agent_waits_when_every_worker_is_busy(self):
+        blocks = [asyncio.create_task(self.run_at(f"block{g}", g)) for g in ("a", "b")]
+        await self.until(lambda: len(self.ran) == 2)
+        new = asyncio.create_task(self.run_at("new", "c"))
+        await self.until(lambda: self.pool.queued == 1)
+        self.gate.set()
+        await asyncio.gather(*blocks, new)
+        self.assertIn(self.worker_of("new"), {0, 1})
+
+    def test_rejects_an_unknown_rule(self):
+        with self.assertRaises(Failure):
+            Pool([], TOKEN, affinity_contexts=2, affinity_place="nearest")
+
+    def test_is_the_default(self):
+        self.assertEqual(Pool([], TOKEN, affinity_contexts=2).affinity_place, "free")
+
+
+class AffinityOffTest(AffinityCase):
+    """Without the option requests go to the least busy worker and nothing is recorded."""
+    contexts = 0
+
+    async def test_requests_spread_over_workers(self):
+        for i in range(6):
+            await self.run_at(f"p{i}", "a")
+        self.assertEqual({w for w, _ in self.ran}, {0, 1})
+        self.assertFalse(any(p.workspaces for p in self.order))
+
+    async def test_request_uses_an_idle_worker_at_once(self):
+        first = asyncio.create_task(self.run_at("block", "a"))
+        await self.until(lambda: self.ran)
+        await self.run_at("second", "a")
+        self.assertNotEqual(self.worker_of("second"), self.worker_of("block"))
+        self.gate.set()
+        await first
+
+
 class RevisionTest(unittest.TestCase):
     def setUp(self):
         self.store = Revisions(max_bytes=128, max_revisions=2, ttl=1)
@@ -587,6 +838,7 @@ class RevisionTest(unittest.TestCase):
             self.assertFalse((a.root / "New.lean").exists())
             a.apply({})
             self.assertEqual(a.source("Nested/Proof.lean", "original").read_text(), "original")
+
 
 
 if __name__ == "__main__":
