@@ -23,8 +23,20 @@ from scripts.beam_pool.pool import Pool
 from scripts.beam_pool.protocol import Failure, Snapshot
 from scripts.beam_pool.transport import RpcServer
 from scripts.beam_pool.worker import Worker, file_io
+from tests.installation_fixture import stage
 
 TOKEN = "integration-test-pool-capability"
+_INSTALLATION: Path | None = None
+
+
+def installation() -> Path:
+    """Stage one same-compiler Beam installation from this checkout's build outputs."""
+    global _INSTALLATION
+    if _INSTALLATION is None:
+        directory = tempfile.mkdtemp(prefix="beam-pool-installation-")
+        stage(Path(directory) / "current")
+        _INSTALLATION = Path(directory) / "current"
+    return _INSTALLATION
 
 
 class AttachmentTest(unittest.IsolatedAsyncioTestCase):
@@ -147,8 +159,7 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
         shutil.copytree(self.root, worker_root)
         endpoints = []
         for _ in range(2):
-            worker = Worker(worker_root, REPO / ".lake/build/bin/lean-beam-mcp",
-                            Path(shutil.which("lean")), REPO / ".lake/build/lib/libbeam_Beam_LSP.so")
+            worker = Worker(worker_root, installation())
             self.workers.append(worker)
             await worker.start()
             server = RpcServer(worker.dispatch, TOKEN)
@@ -161,10 +172,9 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.config = self.state / "pool.json"
         await attach(self.root, self.endpoint, TOKEN, self.config)
         self.native = Mcp(["env", f"BEAM_LEAN_POOL_CONFIG={self.config}", f"BEAM_POOL_TOKEN={TOKEN}",
-            str(REPO / ".lake/build/bin/lean-beam-mcp"), "--lean-cmd", shutil.which("lean"),
-            "--lean-plugin", str(REPO / ".lake/build/lib/libbeam_Beam_LSP.so")], str(self.root), 2)
+            str(installation() / "bin/lean-beam-mcp")], str(self.root), 2)
         await self.native.start()
-        synced = await self.call("lean_sync", diagnostics_in_result=True)
+        synced = await self.call("lean_sync", diagnostics="all")
         self.assertEqual(synced["readiness"]["blocking_error_count"], 0, synced)
         self.version = synced["version"]
 
@@ -233,7 +243,7 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
             for _ in range(8)))
         self.assertTrue(all(r["success"] and not r["proof_state"]["goals"] for r in replies))
         self.assertTrue(all(w.completed > 1 for w in self.workers))
-        self.assertEqual(set(replies[0]), {"success", "messages", "traces", "proof_state", "next_handle", "workspace"})
+        self.assertEqual(set(replies[0]), {"success", "messages", "traces", "proof_state", "workspace"})
         self.assertFalse(any(w.handles for w in self.workers))
         failed = await self.call("lean_run_at", version=self.version, line=3, character=2,
                                  text="exact pool_missing_witness")
@@ -568,12 +578,11 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.code, "contentModified")
 
     def cli_env(self):
-        return dict(os.environ, BEAM_HOME=str(REPO), BEAM_LEAN_POOL_CONFIG=str(self.config),
-                    BEAM_POOL_TOKEN=TOKEN, BEAM_SESSION_ROOT=str(self.state / "sessions"),
-                    BEAM_BUNDLE_DIR=str(REPO / ".beam/pool-integration-bundles"))
+        return dict(os.environ, BEAM_LEAN_POOL_CONFIG=str(self.config),
+                    BEAM_POOL_TOKEN=TOKEN, BEAM_SESSION_ROOT=str(self.state / "sessions"))
 
     async def cli(self, *args):
-        proc = await asyncio.create_subprocess_exec(str(REPO / "scripts/lean-beam"),
+        proc = await asyncio.create_subprocess_exec(str(installation() / "bin/lean-beam"),
             "--root", str(self.root), *args, env=self.cli_env(),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         out, err = await proc.communicate()
@@ -581,7 +590,7 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
         return json.loads(out)
 
     async def test_existing_cli_uses_the_same_internal_route(self):
-        self.cli_owner = await asyncio.create_subprocess_exec(str(REPO / "scripts/lean-beam"),
+        self.cli_owner = await asyncio.create_subprocess_exec(str(installation() / "bin/lean-beam"),
             "--root", str(self.root), "serve", env=self.cli_env(),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         async with asyncio.timeout(180):
@@ -593,11 +602,11 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
         reply = await self.cli("run-at-handle", "Proof.lean", version, "3", "2", "constructor")
         self.assertTrue(reply["result"]["success"])
         self.assertGreater(self.pool.completed, before)
-        handle = json.dumps(reply["result"]["handle"])
+        handle = json.dumps(reply["result"]["next_handle"])
         child = await self.cli("run-with-linear", "Proof.lean", handle, "all_goals trivial")
         self.assertTrue(child["result"]["success"])
-        if "handle" in child["result"]:
-            await self.cli("release", "Proof.lean", json.dumps(child["result"]["handle"]))
+        if "next_handle" in child["result"]:
+            await self.cli("release", "Proof.lean", json.dumps(child["result"]["next_handle"]))
 
 
 if __name__ == "__main__":

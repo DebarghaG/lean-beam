@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import json
 import os
-import shutil
 import signal
 import sys
 from pathlib import Path
@@ -36,14 +35,14 @@ def positive(value: str) -> int:
 
 
 def parser() -> argparse.ArgumentParser:
-    root = Path(__file__).resolve().parents[2]
     p = argparse.ArgumentParser(prog="beam-pool", description="Beam worker pool for prepared Lean projects")
     sub = p.add_subparsers(dest="command", required=True)
     worker = sub.add_parser("worker")
     worker.add_argument("--root", type=Path, required=True)
-    worker.add_argument("--mcp", type=Path, default=root / ".lake/build/bin/lean-beam-mcp")
-    worker.add_argument("--plugin", type=Path, default=root / ".lake/build/lib/libbeam_Beam_LSP.so")
-    worker.add_argument("--lean", type=Path, default=Path(shutil.which("lean") or "lean"))
+    worker.add_argument("--installation", type=Path,
+                        default=Path(os.environ.get("BEAM_INSTALL_ROOT",
+                                                    Path.home() / ".local/share/beam")) / "current",
+                        help="installed Beam runtime directory (contains manifest.json)")
     worker.add_argument("--listen", type=endpoint, default=("127.0.0.1", 9001))
     worker.add_argument("--slots", type=positive, default=1)
     worker.add_argument("--timeout", type=positive, default=60)
@@ -92,7 +91,7 @@ async def main(args: argparse.Namespace) -> None:
         print(json.dumps(result, sort_keys=True))
         return
     if args.command == "worker":
-        service = Worker(args.root, args.mcp, args.lean, args.plugin, slots=args.slots,
+        service = Worker(args.root, args.installation, slots=args.slots,
                          timeout=args.timeout, max_handles=args.max_handles, idle_ttl=args.idle_ttl,
                          max_contexts=args.max_contexts, max_project_bytes=args.max_project_bytes)
     else:

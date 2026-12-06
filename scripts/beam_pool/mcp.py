@@ -126,7 +126,9 @@ class Mcp:
             if not isinstance(structured, dict) or type(result.get("isError")) is not bool:
                 raise Failure("protocolError", "MCP tool result lacks typed content")
             if result["isError"]:
-                if (not {"code", "message"} <= structured.keys() <= {"code", "message", "data"} or
+                # Broker failures share code/message/data and may report document_progress.
+                if (not {"code", "message"} <= structured.keys() <=
+                        {"code", "message", "data", "document_progress"} or
                         not isinstance(structured["code"], str) or
                         not isinstance(structured["message"], str)):
                     raise Failure("protocolError", "MCP tool error lacks typed content")

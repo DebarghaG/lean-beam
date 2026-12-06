@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import subprocess
 import tempfile
 import time
 import uuid
@@ -52,11 +51,11 @@ async def file_io(function, *args):
 
 
 class Worker:
-    def __init__(self, root: Path, mcp: Path, lean: Path, plugin: Path, *, slots: int = 1,
+    def __init__(self, root: Path, installation: Path, *, slots: int = 1,
                  timeout: float = 60, max_handles: int = 4096, idle_ttl: float = 1800,
                  cancel_grace: float = 3, max_contexts: int = 4,
                  max_project_bytes: int = 1024 * 1024 * 1024):
-        self.paths = root, mcp, lean, plugin
+        self.paths = root, installation
         self.prepared = False
         self.cancel_grace = cancel_grace
         self.slots, self.timeout, self.max_handles = slots, timeout, max_handles
@@ -79,18 +78,19 @@ class Worker:
         self.maintenance = None
 
     def prepare(self) -> None:
-        root, mcp, lean, plugin = self.paths
+        root, installation = self.paths
         self.snapshot = Snapshot.create(root)
-        # Resolve elan through its supported Lean query, preserving the executable's argv[0].
-        prefix = subprocess.check_output([str(lean), "--print-prefix"], cwd=root, text=True).strip()
-        lean = Path(prefix) / "bin" / "lean"
-        runtime_files = [mcp, mcp.parent / "beam-daemon", lean, plugin,
-                         *sorted((lean.parent.parent / "lib/lean").glob("*.so"))]
-        self.runtime = hashlib.sha256(canonical([digest_file(p) for p in runtime_files])).hexdigest()
+        # A Beam installation records every frontend, runtime, and Lean target it serves. Its
+        # manifest digests those artifacts, so it identifies the runtime without rehashing them.
+        installation = installation.resolve()
+        manifest = installation / "manifest.json"
+        if not manifest.is_file():
+            raise Failure("invalidParams", f"{installation} is not a Beam installation; "
+                          "install with scripts/install-beam.sh and pass its 'current' directory")
+        self.runtime = hashlib.sha256(canonical([digest_file(manifest)])).hexdigest()
         self.snapshot = replace(self.snapshot, identity=hashlib.sha256(
             canonical([self.snapshot.identity, self.runtime])).hexdigest())
-        self.command = [str(mcp.resolve()), "--lean-cmd", str(lean.resolve()),
-                        "--lean-plugin", str(plugin.resolve()), "--respond-to-cancellation"]
+        self.command = [str(installation / "bin/lean-beam-mcp"), "--respond-to-cancellation"]
         self.prepared = True
 
     async def start(self) -> None:

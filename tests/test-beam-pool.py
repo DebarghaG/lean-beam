@@ -34,7 +34,7 @@ class ProtocolTest(unittest.TestCase):
 
 class McpLifetimeTest(unittest.IsolatedAsyncioTestCase):
     async def test_workspace_retirement_bounds_a_cancellation_draining_call(self):
-        worker = Worker(Path.cwd(), Path("unused"), Path("unused"), Path("unused"))
+        worker = Worker(Path.cwd(), Path("unused"))
         release = asyncio.Event()
         completed = asyncio.Event()
 
@@ -89,7 +89,7 @@ class McpLifetimeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(failure.exception.code, "protocolError")
 
     async def test_failed_drain_retires_worker(self):
-        worker = Worker(Path.cwd(), Path("unused"), Path("unused"), Path("unused"))
+        worker = Worker(Path.cwd(), Path("unused"))
         worker.begin_recycle = Mock()
         old = object()
         async def invalid_reply():
@@ -127,7 +127,7 @@ for line in sys.stdin:
         self.addAsyncCleanup(mcp.close)
         with patch.dict(os.environ, BEAM_POOL_TOKEN=TOKEN, BEAM_LEAN_POOL_CONFIG="unused"):
             await mcp.start()
-        worker = Worker(Path.cwd(), Path("unused"), Path("unused"), Path("unused"))
+        worker = Worker(Path.cwd(), Path("unused"))
         worker.snapshot = SimpleNamespace(root=Path.cwd())
         started = asyncio.Event()
         async def emit(event):

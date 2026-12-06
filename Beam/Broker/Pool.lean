@@ -385,15 +385,42 @@ def projectUnchanged (binding : Binding) (revision : ProjectRevision) :
       return .error <| responseFailureFor .contentModified "project changed during pool execution"
     return .ok ()
 
--- Convert the closed MCP result to the existing broker/LSP result field names exactly once.
+private def optionalString? (j : Json) (name : String) : Except String (Option String) :=
+  match j.getObjVal? name with
+  | .ok .null | .error _ => pure none
+  | .ok value => some <$> fromJson? value
+
+-- Workers return MCP projections (`Beam.Output`): snake_case goals and an opaque `next_handle`
+-- that the gateway already replaced with its lease id. Decode them once into broker/LSP types.
+private def decodeHyp (j : Json) : Except String Beam.LSP.Lib.GoalHyp := do
+  pure {
+    names := ← j.getObjValAs? (Array String) "names"
+    type := ← j.getObjValAs? String "type"
+    value? := ← optionalString? j "value"
+  }
+
+private def decodeGoal (j : Json) : Except String Beam.LSP.Lib.Goal := do
+  let hyps ← (← j.getObjValAs? (Array Json) "hyps").mapM decodeHyp
+  pure {
+    userName? := ← optionalString? j "user_name"
+    goalPrefix := (← optionalString? j "goal_prefix").getD "⊢ "
+    target := ← j.getObjValAs? String "target"
+    hyps
+  }
+
+private def decodeProofState? (r : Json) : Except String (Option Beam.LSP.Lib.ProofState) := do
+  match r.getObjVal? "proof_state" with
+  | .ok .null | .error _ => pure none
+  | .ok state => pure <| some { goals := ← (← state.getObjValAs? (Array Json) "goals").mapM decodeGoal }
+
 def result (reply : Json) : Except ResponseFailure Json := do
   let decoded : Except String Json := do
     let r ← reply.getObjVal? "result"
     let success ← r.getObjValAs? Bool "success"
     let messages ← r.getObjValAs? (Array Beam.LSP.RunAt.Message) "messages"
     let traces ← r.getObjValAs? (Array String) "traces"
-    let proofState? ← r.getObjValAs? (Option Beam.LSP.Lib.ProofState) "proof_state"
-    let handle? ← r.getObjValAs? (Option String) "next_handle"
+    let proofState? ← decodeProofState? r
+    let handle? ← optionalString? r "next_handle"
     let result := toJson ({ success, messages, traces, proofState? } : Beam.LSP.RunAt.Result)
     pure <| match handle? with
       | some handle => result.setObjVal! "handle" (toJson handle)

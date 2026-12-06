@@ -534,11 +534,13 @@ private def InFlightRequest.markClientCancelled
         pure (true, current.brokerRequest?)
     | .clientCancelled | .completed => pure (false, none)
 
-private def InFlightRequest.cancel (request : InFlightRequest) : IO Unit := do
+private def InFlightRequest.cancel (request : InFlightRequest) (keepResponse : Bool := false) :
+    IO Unit := do
   let (cancelled, brokerRequest?) ← request.markClientCancelled
   if cancelled then
     request.clientCancelled.resolve ()
-    request.output.cancel
+    -- Owned pool workers keep the terminal slot to learn whether execution retained a handle.
+    unless keepResponse do request.output.cancel
     match brokerRequest? with
     | none => pure ()
     | some brokerRequest =>
@@ -556,7 +558,7 @@ private def Coordinator.cancelRequest
     pure <| (← get).inFlight.get? id
   match request? with
   | none => pure ()
-  | some request => request.cancel
+  | some request => request.cancel coordinator.respondToCancellation
 
 private def Coordinator.beginClosing
     (coordinator : Coordinator) : IO (Array InFlightRequest) := do
