@@ -131,6 +131,7 @@ private def buildNativeObject (pkg : Package) (name : String) : FetchM (Job File
 
 target beamControlDirObj (pkg) : FilePath := buildNativeObject pkg "control_dir"
 target beamProcessJobObj (pkg) : FilePath := buildNativeObject pkg "process_job"
+target beamPoolWatchObj (pkg) : FilePath := buildNativeObject pkg "pool_watch"
 
 lean_lib Beam.LSP where
   globs := #[.andSubmodules `Beam.LSP]
@@ -145,13 +146,6 @@ target beamInstallerPolicy (pkg) : Unit := do
   let inputs ← (#[("validated-lean-toolchains" : FilePath), "compatible-lean-release-lines"]).mapM fun file =>
     inputBinFile (pkg.dir / file)
   return (Job.collectArray inputs).map fun _ => ()
-
-target beamPoolWatchObj (pkg) : FilePath := do
-  let srcFile := pkg.dir / "Beam" / "Native" / "pool_watch.c"
-  let oFile := pkg.buildDir / "native" / "pool_watch.o"
-  let srcTarget ← inputTextFile srcFile
-  buildFileAfterDep oFile srcTarget fun srcFile => do
-    compileO oFile srcFile #["-I", (← getLeanIncludeDir).toString, "-fPIC"]
 
 lean_lib Beam where
   defaultFacets := #[`shared]
