@@ -14,15 +14,19 @@ Pool clients and workers require Linux; the pool scripts also require Python 3.1
 
 ## Run locally
 
-Build Beam and choose a shared token:
+Install Beam for the project's Lean toolchain (see [setup](SETUP.md)) and choose a shared token:
 
 ```bash
-lake build beam-cli beam-daemon lean-beam-mcp Beam.LSP:shared
+./scripts/install-beam.sh --dont-ask --toolchain "$(cat /path/to/project/lean-toolchain)"
 export BEAM_POOL_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 ```
 
 Run these in separate terminals with the same token, replacing `/path/to/project` with a prepared
-Lean project. Each worker admits one request at a time by default.
+Lean project. Workers start `lean-beam-mcp` from the installed runtime directory,
+`${BEAM_INSTALL_ROOT:-$HOME/.local/share/beam}/current` by default; pass `--installation DIR` to
+use another installation. The installation's `manifest.json` identifies the worker runtime, so
+attachment rejects workers whose installed runtime differs. Each worker admits one request at a
+time by default.
 
 ```bash
 scripts/beam-pool worker --root /path/to/project --listen 127.0.0.1:9001
@@ -35,7 +39,7 @@ Attach the matching local project and start the usual Beam session:
 ```bash
 scripts/beam-pool attach --root /path/to/project --config "$PWD/.beam/pool.json"
 export BEAM_LEAN_POOL_CONFIG="$PWD/.beam/pool.json"
-scripts/lean-beam --root /path/to/project serve
+lean-beam --root /path/to/project serve
 ```
 
 For MCP, set `BEAM_LEAN_POOL_CONFIG` and `BEAM_POOL_TOKEN` in the MCP server's environment instead.

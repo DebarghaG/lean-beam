@@ -83,7 +83,7 @@ private def withCoordinator
   let coordinator := (stdioPrivate% Beam.Mcp.Server.Coordinator.mk)
     (← ServerState.create)
     (← Std.Mutex.new ((stdioPrivate% Beam.Mcp.Server.RoutingState.mk) 1 {} {} none false {}))
-    writer limits
+    writer limits false
   try test coordinator frames
   finally
     writer.fail (IO.userError "coordinator fixture cleanup")
