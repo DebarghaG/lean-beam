@@ -32,6 +32,9 @@ async def client():
     token = os.environ["BEAM_POOL_TOKEN"]
     prepared = Path(os.environ.get("BEAM_POOL_TEST_PROJECT", "/project"))
     agents = int(os.environ.get("BEAM_POOL_TEST_CLIENTS", "2"))
+    # The image records its Beam installation in BEAM_INSTALL_ROOT, as the installer does.
+    installed_mcp = Path(os.environ.get("BEAM_INSTALL_ROOT", Path.home() / ".local/share/beam"),
+                         "current", "bin", "lean-beam-mcp")
     mathlib = os.environ.get("BEAM_POOL_TEST_MATHLIB") == "1"
     assert agents >= 2
     processes, handles, tasks = [], [], []
@@ -89,9 +92,7 @@ async def client():
                         str(root / proof_path), cwd=root, stdout=asyncio.subprocess.DEVNULL)
                     assert await setup.wait() == 0, "prepared Mathlib dependencies need rebuilding"
                 mcp = Mcp(["env", f"BEAM_LEAN_POOL_CONFIG={config}", f"BEAM_POOL_TOKEN={token}",
-                    str(REPO / ".lake/build/bin/lean-beam-mcp"),
-                    "--lean-cmd", shutil.which("lean"), "--lean-plugin",
-                    str(REPO / ".lake/build/lib/libbeam_Beam_LSP.so")], str(root), 2)
+                    str(installed_mcp)], str(root), 2)
                 processes.append(mcp)
                 await mcp.start()
 

@@ -1,29 +1,31 @@
 # syntax=docker/dockerfile:1
+# Workers, the gateway, and the prepared Mathlib project share one Lean toolchain: the toolchain
+# pinned by this repository and by deploy/beam-pool/mathlib/lean-toolchain.
 FROM ubuntu:24.04 AS toolchain
-ARG TARGETARCH
-ARG LEAN_VERSION=4.33.0
+ENV ELAN_HOME=/opt/elan PATH="/opt/elan/bin:${PATH}"
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl zstd build-essential git python3
-RUN case "$TARGETARCH" in arm64) platform=linux_aarch64 ;; amd64) platform=linux ;; *) exit 1 ;; esac && \
-    mkdir -p /opt/lean && \
-    curl --fail --location --retry 3 \
-      "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-${platform}.tar.zst" \
-      -o /tmp/lean.tar.zst && \
-    tar --zstd -xf /tmp/lean.tar.zst --strip-components=1 -C /opt/lean && \
-    rm /tmp/lean.tar.zst
-ENV PATH="/opt/lean/bin:${PATH}"
+COPY lean-toolchain /tmp/lean-toolchain
+RUN curl --fail --location --retry 3 \
+      https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh && \
+    sh /tmp/elan-init.sh -y --no-modify-path --default-toolchain none && \
+    elan toolchain install "$(cat /tmp/lean-toolchain)" && \
+    elan default "$(cat /tmp/lean-toolchain)" && \
+    rm /tmp/elan-init.sh
 
 FROM toolchain AS build
-WORKDIR /opt/beam
-COPY Beam.lean lakefile.lean lake-manifest.json lean-toolchain LICENSE ./
-COPY Beam ./Beam
-COPY scripts/beam_pool ./scripts/beam_pool
-RUN test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}" && \
-    lake build lean-beam-mcp beam-daemon Beam.LSP:shared
+WORKDIR /src
+COPY . .
+# Install through the supported installer so workers run a recorded Beam installation.
+# The installer stages private directories; the unprivileged runtime user only needs to read them.
+RUN BEAM_INSTALL_ROOT=/opt/beam/runtime BEAM_BIN_HOME=/opt/beam/bin \
+    ./scripts/install-beam.sh --dont-ask --toolchain "$(cat lean-toolchain)" && \
+    chmod -R a+rX,go-w /opt/beam
 
 FROM toolchain AS mathlib-build
 WORKDIR /project
 COPY deploy/beam-pool/mathlib/lakefile.toml deploy/beam-pool/mathlib/lake-manifest.json deploy/beam-pool/mathlib/lean-toolchain ./
+RUN test "$(cat lean-toolchain)" = "$(cat /tmp/lean-toolchain)"
 RUN python3 - <<'PY'
 import json
 import subprocess
@@ -38,8 +40,7 @@ for package in json.loads(Path("lake-manifest.json").read_text())["packages"]:
     git("fetch", "-q", "--depth=1", "origin", package["rev"])
     git("checkout", "-q", "--detach", "FETCH_HEAD")
 PY
-RUN test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}" && \
-    lake exe cache get && \
+RUN lake exe cache get && \
     test "$(cat .lake/packages/mathlib/lean-toolchain)" = "$(cat lean-toolchain)"
 # Lake needs the generated build files when an editor opens a proof.
 RUN rm -f /project/.lake/packages/mathlib/.lake/build/bin/cache*
@@ -59,13 +60,13 @@ RUN --network=none lake --no-build setup-file /tmp/Proofs.lean > /tmp/setup.json
 FROM ubuntu:24.04 AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends python3 libgmp10 libuv1t64 \
     ca-certificates git stunnel4 && rm -rf /var/lib/apt/lists/*
-COPY --from=build /opt/lean /opt/lean
-COPY --from=build /opt/beam/.lake/build/bin/lean-beam-mcp /opt/beam/.lake/build/bin/beam-daemon /opt/beam/.lake/build/bin/
-COPY --from=build /opt/beam/.lake/build/lib/libbeam_Beam_LSP.so /opt/beam/.lake/build/lib/
-COPY --from=build /opt/beam/LICENSE /opt/beam/
-COPY --from=build /opt/beam/scripts /opt/beam/scripts
+COPY --from=build /opt/elan /opt/elan
+COPY --from=build /opt/beam /opt/beam
+COPY --from=build /src/LICENSE /opt/beam/
+COPY --from=build /src/scripts/beam_pool /opt/beam/scripts/beam_pool
 COPY --from=mathlib-build --chown=1000:1000 /project /project
-ENV PATH="/opt/lean/bin:${PATH}"
+ENV ELAN_HOME=/opt/elan BEAM_INSTALL_ROOT=/opt/beam/runtime \
+    PATH="/opt/beam/bin:/opt/elan/bin:${PATH}"
 WORKDIR /opt/beam
 USER 1000:1000
 ENTRYPOINT ["python3", "-m", "scripts.beam_pool"]

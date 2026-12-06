@@ -6,8 +6,8 @@ gateway and one-CPU workers. A local stunnel process connects Beam to Tapis's TL
 Build and publish the [pool image](Dockerfile) with a fixed release tag. Have a Tapis
 administrator allowlist its repository. Workers for one project need the same architecture and
 runtime. Use the same Lean version and compatible native artifacts on the agent machine.
-The image includes Lean 4.33 and a prepared Mathlib environment at `/project`, without an
-example proof. Use the same image and platform for workers and agent-side MCP. Attach a copy of
+The image includes this repository's Lean toolchain, an installed Beam runtime, and a prepared
+Mathlib environment at `/project`, without an example proof. Use the same image and platform for workers and agent-side MCP. Attach a copy of
 `/project` before adding private proof files; Beam sends source edits to the workers.
 Put proofs in `Proofs.lean` or under `Proofs/`, the workspace's registered Lean library.
 Private dependencies need an identical prepared snapshot on both sides.

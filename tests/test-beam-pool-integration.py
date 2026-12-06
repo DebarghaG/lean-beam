@@ -44,7 +44,7 @@ class AttachmentTest(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="beam-pool-attach-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        (self.root / "lean-toolchain").write_text("leanprover/lean4:v4.33.0\n")
+        (self.root / "lean-toolchain").write_text((REPO / "lean-toolchain").read_text())
         (self.root / "Main.lean").write_text("example : True := by trivial\n")
         self.files = Snapshot.create(self.root).files
         self.snapshots = ["prepared"]
