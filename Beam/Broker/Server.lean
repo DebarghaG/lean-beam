@@ -2640,9 +2640,11 @@ private def requestPoolBinding?
   liftFailureIO <| Pool.bindingFor root
 
 private def preparePoolRequest
-    (server : ServerRuntime) (req : WorkspaceRequest) (snapshot : FileSyncSnapshot)
-    (expectedVersion? : Option Nat) (handle? : Option Handle := none) :
+    (server : ServerRuntime) (req : WorkspaceRequest) (binding : Pool.Binding)
+    (snapshot : FileSyncSnapshot) (expectedVersion? : Option Nat)
+    (handle? : Option Handle := none) (position? : Option Lsp.Position := none) :
     HandlerM PreparedPoolRequest := do
+  liftFailureIO <| Pool.checkPath binding snapshot.path
   liftFailureIO <| server.withRequestSessionState req do
     withSessionForSnapshot req.workspaceId snapshot (cancelRef? := req.cancelRef?)
         (output? := req.output?) fun session => do
@@ -2659,20 +2661,18 @@ private def preparePoolRequest
           return .error <| documentVersionMismatchFailure expected doc.version snapshot.uri
       if doc.rawSourceHash != snapshot.file.rawSourceHash then
         return .error <| responseFailureFor .contentModified "source snapshot was superseded"
+      if let some position := position? then
+        if let .error message := doc.positionBounds.validate position then
+          return .error <| responseFailureFor .invalidParams message
       return .ok { session
                    version := doc.version
                    documentGeneration := (session.poolDocumentGenerations.get? snapshot.uri).getD 0 }
 
+/-- Pool results are valid only for the same backend session, document version, and opening. -/
 private def validatePoolRequest
     (server : ServerRuntime) (prepared : PreparedPoolRequest) (snapshot : FileSyncSnapshot)
-    (binding : Pool.Binding) (cancelRef? : Option (IO.Ref Bool)) : HandlerM Unit := do
+    (cancelRef? : Option (IO.Ref Bool)) : HandlerM Unit := do
   liftFailureIO <| ensureRequestNotCancelled cancelRef?
-  liftFailureIO <| Pool.checkPath binding snapshot.path
-  let sourceMatches ← liftHandlerIO do
-    try pure ((← IO.FS.readFile snapshot.path) == snapshot.text)
-    catch _ => pure false
-  unless sourceMatches do
-    throw <| responseFailureFor .contentModified "source changed during pool execution"
   let valid ← withCurrentMatchingSession server cancelRef? prepared.session fun current => do
     return (current.docs.get? snapshot.uri).any fun doc =>
       doc.version == prepared.version && doc.rawSourceHash == snapshot.file.rawSourceHash &&
@@ -2683,7 +2683,6 @@ private def executePoolRequest
     (server : ServerRuntime) (binding : Pool.Binding)
     (snapshot : FileSyncSnapshot) (prepared : PreparedPoolRequest) (op : String) (args : Json)
     (storeHandle : Bool) (cancelRef? : Option (IO.Ref Bool)) : HandlerM Response := do
-  validatePoolRequest server prepared snapshot binding cancelRef?
   let group := prepared.session.sessionToken
   let revision? ← if op == "runAt" then
     pure <| some (← liftFailureIO <| Pool.prepareProject binding group cancelRef?)
@@ -2691,21 +2690,18 @@ private def executePoolRequest
   let args := match revision? with
     | some revision => args.setObjVal! "revision" (toJson revision.id)
     | none => args
-  validatePoolRequest server prepared snapshot binding cancelRef?
+  validatePoolRequest server prepared snapshot cancelRef?
   let reply ← liftFailureIO <| Pool.request binding op
     (args.setObjVal! "group" (toJson group)) cancelRef?
   if op == "release" then
-    validatePoolRequest server prepared snapshot binding cancelRef?
     let result ← requestArg <| match reply.getObjVal? "result" with
       | .ok value => .ok value
       | .error _ => .error <| responseFailureFor .internalError "pool release lacks result"
     return Response.success result
   let result ← requestArg <| Pool.result reply
   let id? := (result.getObjValAs? String "handle").toOption
-  let validation ← liftHandlerIO <| (do
-    validatePoolRequest server prepared snapshot binding cancelRef?
-    if let some revision := revision? then
-      liftFailureIO <| Pool.projectUnchanged binding revision).run
+  -- Release a result that can no longer be returned, rather than leave it until expiry.
+  let validation ← liftHandlerIO (validatePoolRequest server prepared snapshot cancelRef?).run
   if !validation.isOk || !storeHandle then
     if let some id := id? then
       discard <| liftHandlerIO <| Pool.request binding "release"
@@ -2733,7 +2729,8 @@ private def handlePoolRunAt
     (binding : Pool.Binding) : HandlerM Response := do
   liftFailureIO <| ensureRequestNotCancelled req.cancelRef?
   let snapshot ← liftFailureIO <| readRequestSyncSnapshot server req
-  let prepared ← preparePoolRequest server req snapshot (some request.version)
+  let prepared ← preparePoolRequest server req binding snapshot (some request.version)
+    (position? := some { line := request.line, character := request.character })
   let path := Beam.pathRelativeToRootOrUri prepared.session.root snapshot.uri
   executePoolRequest server binding snapshot prepared "runAt" (Json.mkObj [
     ("snapshot", toJson binding.snapshot), ("path", toJson path),
@@ -2756,7 +2753,7 @@ private def handlePoolContinuation
   let snapshot ← liftFailureIO <| readRequestSyncSnapshot server req
   unless handle.path == snapshot.path.toString do
     throw <| responseFailureFor .invalidParams "handle belongs to a different document"
-  let prepared ← preparePoolRequest server req snapshot (some handle.version) (some outer)
+  let prepared ← preparePoolRequest server req binding snapshot (some handle.version) (some outer)
   unless prepared.documentGeneration == handle.documentGeneration do
     throw <| responseFailureFor .contentModified "handle belongs to a closed document"
   let args := Json.mkObj <| [("handle", toJson handle.id)] ++

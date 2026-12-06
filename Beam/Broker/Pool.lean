@@ -272,7 +272,6 @@ private def projectCache (binding : Binding) : IO (Std.Mutex ProjectState) :=
 
 structure ProjectRevision where
   id : String
-  sequence : Nat
 
 private def uploadFile (binding : Binding) (group : String) (input : InputStamp)
     (cancelRef? : Option (IO.Ref Bool)) : Action String := do
@@ -354,7 +353,7 @@ private def prepareProjectState (binding : Binding) (group : String) (old : Proj
   if let some watch := state.watch? then
     unless (← liftIO <| Files.changed watch).isEmpty do
       throw <| responseFailureFor .contentModified "project changed before pool execution"
-  return (state, { id, sequence := state.sequence })
+  return (state, { id })
 
 def prepareProject (binding : Binding) (group : String) (cancelRef? : Option (IO.Ref Bool)) :
     IO (Except ResponseFailure ProjectRevision) := do
@@ -371,19 +370,6 @@ def prepareProject (binding : Binding) (group : String) (cancelRef? : Option (IO
           return .ok revision
     catch error =>
       return .error <| responseFailureFor .contentModified s!"cannot prepare pool project: {error}"
-
-def projectUnchanged (binding : Binding) (revision : ProjectRevision) :
-    IO (Except ResponseFailure Unit) := do
-  let cache ← projectCache binding
-  cache.atomically do
-    let state ← get
-    let changed ← match state.watch? with
-      | some watch => Files.changed watch
-      | none => pure #["*"]
-    unless changed.isEmpty do set { state with dirty := true }
-    if state.dirty || state.sequence != revision.sequence || !changed.isEmpty then
-      return .error <| responseFailureFor .contentModified "project changed during pool execution"
-    return .ok ()
 
 private def optionalString? (j : Json) (name : String) : Except String (Option String) :=
   match j.getObjVal? name with

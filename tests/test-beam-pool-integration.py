@@ -249,6 +249,16 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
                                  text="exact pool_missing_witness")
         self.assertFalse(failed["success"])
 
+    async def test_out_of_range_position_is_rejected_before_dispatch(self):
+        def worker_calls():
+            return [(w.completed, w.failures) for w in self.workers]
+        before = worker_calls()
+        with self.assertRaises(Failure) as error:
+            await self.call("lean_run_at", version=self.version, line=99, character=0,
+                            text="trivial")
+        self.assertEqual(error.exception.code, "invalidParams")
+        self.assertEqual(worker_calls(), before)
+
     async def test_command_continuations_preserve_isolation(self):
         reply = await self.call("lean_run_at_handle", version=self.version, line=2, character=0,
                                 text="def poolOnly : Nat := 7")
