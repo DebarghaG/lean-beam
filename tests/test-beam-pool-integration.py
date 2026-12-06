@@ -204,8 +204,8 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "requires Linux descriptor accounting")
     async def test_workspace_cleanup_releases_backend_pipes(self):
-        # Keep the same MCP process alive across sessions, as a pool worker does. Each drop used
-        # to retain three pipe handles through the redundant forced-termination/PID lookup path.
+        # Pool workers keep one MCP process alive across many workspace drops, so each drop must
+        # release its backend's pipe handles.
         workspace = {"workspace": {"root": str(self.root)}}
         await self.native.call("lean_drop_workspace", workspace)
         descriptors = Path(f"/proc/{self.native.proc.pid}/fd")
