@@ -9,8 +9,9 @@ import signal
 import sys
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 
-from .protocol import Failure, MAX_FRAME, canonical
+from .protocol import MAX_FRAME, Failure, canonical
 from .transport import Emit, read_frame
 
 
@@ -18,12 +19,15 @@ from .transport import Emit, read_frame
 class Pending:
     result: asyncio.Future
     progress: asyncio.Queue
+    written: bool = False
 
 
 class Mcp:
-    def __init__(self, command: list[str], root: str, threads: int, *, drain_on_cancel: bool = False):
+    def __init__(self, command: list[str], root: str, threads: int, *, drain_on_cancel: bool = False,
+                 shared_roots: list[str] | None = None):
         self.command, self.root, self.threads = command, root, threads
         self.drain_on_cancel = drain_on_cancel
+        self.shared_roots = shared_roots
         self.proc = None
         self.pending: dict[str, Pending] = {}
         self.write_lock = asyncio.Lock()
@@ -36,6 +40,11 @@ class Mcp:
         # Workers execute locally; inheriting the client binding would recursively route back.
         env.pop("BEAM_LEAN_POOL_CONFIG", None)
         env.pop("BEAM_POOL_TOKEN", None)
+        env.pop("BEAM_POOL_SHARED_ROOTS", None)
+        env.pop("BEAM_POOL_SHARED_LAKE", None)
+        if self.shared_roots:
+            env["BEAM_POOL_SHARED_ROOTS"] = os.pathsep.join(self.shared_roots)
+            env["BEAM_POOL_SHARED_LAKE"] = str(Path(__file__).resolve().with_name("shared_lake.py"))
         self.proc = await asyncio.create_subprocess_exec(
             *self.command, cwd=self.root, env=env, start_new_session=True,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -49,6 +58,8 @@ class Mcp:
             if self.closed or self.proc.returncode is not None:
                 raise Failure("workerLost", "MCP process is unavailable")
             self.proc.stdin.write(canonical(value) + b"\n")
+            if "id" in value:
+                self.pending[value["id"]].written = True
             await self.proc.stdin.drain()
 
     async def read_stderr(self) -> None:
@@ -78,9 +89,9 @@ class Mcp:
                     pending.result.set_result(message)
         except Failure as error:
             failure = error
-        except (ConnectionError, OSError) as error:
-            failure = Failure("workerLost", str(error))
-        except Exception:
+        except OSError:
+            failure = Failure("workerLost", "MCP output pipe failed")
+        except (AttributeError, TypeError, ValueError):
             failure = Failure("protocolError", "malformed MCP response")
         finally:
             self.failure = failure
@@ -111,6 +122,9 @@ class Mcp:
                         "progressToken": identity}}})
                 message = await asyncio.shield(pending.result)
             except asyncio.CancelledError:
+                # Cancellation while waiting for the writer has no remote lifetime.
+                if not pending.written:
+                    raise
                 with contextlib.suppress(ConnectionError, Failure):
                     await self.send({"jsonrpc": "2.0", "method": "notifications/cancelled",
                                      "params": {"requestId": identity, "reason": "pool request ended"}})
@@ -120,13 +134,20 @@ class Mcp:
                 message = await asyncio.shield(pending.result)
             if "error" in message:
                 error = message["error"]
+                if ("result" in message or not isinstance(error, dict) or
+                        type(error.get("code")) is not int or not isinstance(error.get("message"), str)):
+                    raise Failure("protocolError", "invalid MCP error response")
                 raise Failure("mcpError", error["message"], error)
-            result = message.get("result", {})
+            result = message.get("result")
+            if not isinstance(result, dict):
+                raise Failure("protocolError", "invalid MCP result")
             structured = result.get("structuredContent")
             if not isinstance(structured, dict) or type(result.get("isError")) is not bool:
                 raise Failure("protocolError", "MCP tool result lacks typed content")
             if result["isError"]:
-                if (not {"code", "message"} <= structured.keys() <= {"code", "message", "data"} or
+                # Broker failures share code/message/data and may report document_progress.
+                if (not {"code", "message"} <= structured.keys() <=
+                        {"code", "message", "data", "document_progress"} or
                         not isinstance(structured["code"], str) or
                         not isinstance(structured["message"], str)):
                     raise Failure("protocolError", "MCP tool error lacks typed content")

@@ -4,10 +4,21 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
 
-import Beam.Broker.Backend.Lean
-import Beam.Broker.Backend.Rocq
-import Beam.Broker.Backend.Shared
+import Lean
+import Lean.Data.Lsp.Extra
+import Lean.Data.Lsp.LanguageFeatures
+import Beam.Broker.Config
+import Beam.Broker.LakeHelper
+import Beam.Broker.Protocol
+import Beam.LSP.Goals
+import Beam.LSP.ImportBasis
+import Beam.LSP.RunAt
 import Beam.LSP.Save
+import Beam.LSP.Todo
+import Beam.Path
+
+open Lean
+open Lean.Lsp
 
 namespace Beam.Broker
 
@@ -15,95 +26,95 @@ namespace Beam.Broker
 handler without importing the handler module into the broker. -/
 structure DiagnosticsBarrierResult where
   version : Nat
+  /-- Whether a snapshot reports a fatal stop preventing further file processing.
+      Ordinary elaboration errors do not set this flag. -/
+  hasFatalSnapshot : Bool
   directImports : Array String := #[]
   saveReadiness : Beam.LSP.Save.SaveReadinessResult
   deriving Lean.FromJson, Lean.ToJson
 
-def backendCommand
-    (config : BrokerConfig)
-    (backend : Backend) : IO (String × Array String × Array (String × Option String)) := do
-  match backend with
-  | .lean => Backend.Lean.command config
-  | .rocq =>
-      let (cmd, args) ← Backend.Rocq.command config
-      pure (cmd, args, #[])
+def leanCommand (config : BrokerConfig) (control : LakeHelperControl := {}) :
+    IO (Except BrokerFailure (String × Array String × Array (String × Option String))) := do
+  let some leanConfig := config.lean?
+    | throw <| IO.userError "Lean backend is not configured"
+  let plugin ← Beam.resolveExistingPath leanConfig.plugin
+  let lakeEnv ← match ← runLakeHelperServerEnv leanConfig.lakeHelper { root := config.root.toString } control with
+    | .error failure => return .error failure
+    | .ok env => pure env
+  pure <| .ok (
+    leanConfig.command,
+    #["--server"] ++ lakeEnv.moreServerArgs ++
+      #[s!"--plugin={plugin}", "-Dexperimental.module=true"],
+    lakeEnv.env)
 
-def initializeParams (backend : Backend) (root : System.FilePath) : Lean.Json :=
-  match backend with
-  | .lean => Backend.Lean.initializeParams root
-  | .rocq => Backend.Rocq.initializeParams root
+def initializeParams (root : System.FilePath) : Json :=
+  let rootUri := System.Uri.pathToUri root
+  toJson ({
+    processId? := some 0
+    rootUri? := some rootUri
+    workspaceFolders? := some #[{ uri := rootUri, name := root.fileName.getD root.toString }]
+    initializationOptions? := some { hasWidgets? := some true, logCfg? := none }
+    capabilities := {
+      textDocument? := some {
+        completion? := some {
+          completionItem? := some { insertReplaceSupport? := true }
+        }
+      }
+    }
+    : InitializeParams
+  })
 
-def runAtMethod (backend : Backend) : Except String String :=
-  match backend with
-  | .lean => .ok Backend.Lean.runAtMethod
-  | .rocq => Backend.Rocq.runAtMethod
+def importBasisCaptureMethod : String :=
+  Beam.LSP.ImportBasis.captureMethod
 
-def hoverMethod (backend : Backend) : Except String String :=
-  match backend with
-  | .lean => .ok Backend.Lean.hoverMethod
-  | .rocq => .error "rocq backend does not support hover queries"
+def importBasisCheckMethod : String :=
+  Beam.LSP.ImportBasis.checkMethod
 
-def signatureHelpMethod (backend : Backend) : Except String String :=
-  match backend with
-  | .lean => .ok Backend.Lean.signatureHelpMethod
-  | .rocq => .error "rocq backend does not support signature help queries"
+def runAtMethod : String :=
+  Beam.LSP.RunAt.method
 
-def definitionMethod (backend : Backend) : Except String String :=
-  match backend with
-  | .lean => .ok Backend.Lean.definitionMethod
-  | .rocq => .error "rocq backend does not support definition queries"
+def hoverMethod : String :=
+  "textDocument/hover"
 
-def referencesMethod (backend : Backend) : Except String String :=
-  match backend with
-  | .lean => .ok Backend.Lean.referencesMethod
-  | .rocq => .error "rocq backend does not support reference queries"
+def signatureHelpMethod : String :=
+  "textDocument/signatureHelp"
 
-def documentSymbolsMethod (backend : Backend) : Except String String :=
-  match backend with
-  | .lean => .ok Backend.Lean.documentSymbolsMethod
-  | .rocq => .error "rocq backend does not support document symbol queries"
+def definitionMethod : String :=
+  "textDocument/definition"
 
-def workspaceSymbolsMethod (backend : Backend) : Except String String :=
-  match backend with
-  | .lean => .ok Backend.Lean.workspaceSymbolsMethod
-  | .rocq => .error "rocq backend does not support workspace symbol queries"
+def referencesMethod : String :=
+  "textDocument/references"
 
-def codeActionResolveMethod (backend : Backend) : Except String String :=
-  match backend with
-  | .lean => .ok Backend.Lean.codeActionResolveMethod
-  | .rocq => .error "rocq backend does not support code action resolution"
+def waitForILeansMethod : String :=
+  "$/lean/waitForILeans"
 
-def runWithMethod (backend : Backend) : Except String String :=
-  match backend with
-  | .lean => .ok Backend.Lean.runWithMethod
-  | .rocq => Backend.Rocq.runWithMethod
+def documentSymbolsMethod : String :=
+  "textDocument/documentSymbol"
 
-def releaseMethod (backend : Backend) : Except String String :=
-  match backend with
-  | .lean => .ok Backend.Lean.releaseMethod
-  | .rocq => Backend.Rocq.releaseMethod
+def workspaceSymbolsMethod : String :=
+  "workspace/symbol"
 
-def saveArtifactsMethod (backend : Backend) : Except String String :=
-  match backend with
-  | .lean => .ok Backend.Lean.saveArtifactsMethod
-  | .rocq => Backend.Rocq.saveArtifactsMethod
+def codeActionResolveMethod : String :=
+  "codeAction/resolve"
 
-def diagnosticsBarrierMethod (backend : Backend) : Except String String :=
-  match backend with
-  | .lean => .ok Backend.Lean.diagnosticsBarrierMethod
-  | .rocq => .error "rocq backend does not support diagnostics barriers"
+def runWithMethod : String :=
+  Beam.LSP.RunAt.runWithMethod
 
-def goalsMethod (backend : Backend) (mode? : Option GoalMode := none) : Except String String :=
-  match backend with
-  | .lean => .ok (Backend.Lean.goalsMethod mode?)
-  | .rocq => .ok Backend.Rocq.goalsMethod
+def releaseMethod : String :=
+  Beam.LSP.RunAt.releaseHandleMethod
 
-def todoMethod (backend : Backend) : Except String String :=
-  match backend with
-  | .lean => .ok Backend.Lean.todoMethod
-  | .rocq => .error "rocq backend does not support todo queries"
+def saveArtifactsMethod : String :=
+  Beam.LSP.Save.saveArtifactsMethod
 
-def goalPpFormatValue (ppFormat? : Option GoalPpFormat) : String :=
-  Backend.Shared.goalPpFormatValue ppFormat?
+def diagnosticsBarrierMethod : String :=
+  "$/beam/waitForDiagnostics"
+
+def goalsMethod (mode? : Option GoalMode := none) : String :=
+  match mode?.getD .after with
+  | .before => Beam.LSP.Goals.prevMethod
+  | .after => Beam.LSP.Goals.afterMethod
+
+def todoMethod : String :=
+  Beam.LSP.Todo.method
 
 end Beam.Broker

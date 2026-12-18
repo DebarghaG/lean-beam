@@ -19,6 +19,7 @@ sys.path.insert(0, str(REPO))
 from scripts.beam_pool.mcp import Mcp
 from scripts.beam_pool.protocol import Failure
 from scripts.beam_pool.transport import rpc
+from tests.installation_fixture import stage
 
 
 async def main():
@@ -68,10 +69,12 @@ async def main():
         shutil.copytree(prepared, local)
         config = state / "pool.json"
         await operator("attach", "--root", str(local), "--config", str(config))
+        # The agent side runs an installed MCP server, as a user would.
+        installation = state / "installation" / "current"
+        await asyncio.to_thread(stage, installation)
         native = Mcp([
             "env", f"BEAM_LEAN_POOL_CONFIG={config}", f"BEAM_POOL_TOKEN={token}",
-            str(REPO / ".lake/build/bin/lean-beam-mcp"), "--lean-cmd", shutil.which("lean"),
-            "--lean-plugin", str(REPO / ".lake/build/lib/libbeam_Beam_LSP.so"),
+            str(installation / "bin/lean-beam-mcp"),
         ], str(local), 2)
         await native.start()
 

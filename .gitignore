@@ -4,8 +4,13 @@
 /_eval/
 /.runat/
 /.codex
+/.worktrees/
+# Task worktrees created before the harness moved to .worktrees.
 /.codex-worktrees/
+/.claude/settings.local.json
+/.claude/worktrees/
 /.tmp/
+/.native-test/
 .beam/
 __pycache__/
 *.pyc

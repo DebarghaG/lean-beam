@@ -4,7 +4,6 @@ import argparse
 import base64
 import binascii
 import json
-import select
 import socketserver
 import subprocess
 import sys
@@ -15,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
+from lib.pipe_lines import PipeLineReader
 from mcp_test_util import MCP_LEGACY_PROTOCOL_VERSION, MCP_MODERN_PROTOCOL_VERSION
 
 
@@ -47,6 +47,7 @@ class StdioMcpServer:
             encoding="utf-8",
             bufsize=1,
         )
+        self.stdout_lines = PipeLineReader(self.proc.stdout)
         self.stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self.stderr_thread.start()
 
@@ -102,24 +103,21 @@ class StdioMcpServer:
     def _read_response(self):
         deadline = time.monotonic() + self.timeout
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise BridgeError(
-                    "timed out waiting for lean-beam-mcp response\n"
-                    f"lean-beam-mcp stderr tail:\n{self.stderr_tail() or '<empty>'}"
-                )
             if self.proc.poll() is not None:
                 stderr = self.stderr_tail()
                 raise BridgeError(f"lean-beam-mcp exited with code {self.proc.returncode}\n{stderr}")
-            ready, _, _ = select.select([self.proc.stdout], [], [], remaining)
-            if not ready:
-                continue
-            line = self.proc.stdout.readline()
-            if line == "":
+            try:
+                line = self.stdout_lines.read_line(deadline=deadline)
+            except TimeoutError:
+                raise BridgeError(
+                    "timed out waiting for lean-beam-mcp response\n"
+                    f"lean-beam-mcp stderr tail:\n{self.stderr_tail() or '<empty>'}"
+                ) from None
+            if not line:
                 raise BridgeError("lean-beam-mcp closed stdout")
             try:
-                message = json.loads(line)
-            except json.JSONDecodeError as err:
+                message = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as err:
                 raise BridgeError(f"lean-beam-mcp wrote invalid JSON: {err}: {line!r}") from err
             if "method" in message and "id" not in message:
                 continue
@@ -379,8 +377,6 @@ class McpBridgeHandler(BaseHTTPRequestHandler):
 def parse_args():
     parser = argparse.ArgumentParser(description="Bridge lean-beam-mcp stdio to a local MCP Streamable HTTP endpoint.")
     parser.add_argument("--server", required=True, help="Path to lean-beam-mcp executable.")
-    parser.add_argument("--lean-cmd", default="lean")
-    parser.add_argument("--lean-plugin", required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--endpoint", default="/mcp")
@@ -396,13 +392,7 @@ def parse_args():
 def main():
     args = parse_args()
     repo_root = Path.cwd()
-    command = [
-        str(Path(args.server)),
-        "--lean-cmd",
-        args.lean_cmd,
-        "--lean-plugin",
-        args.lean_plugin,
-    ]
+    command = [str(Path(args.server))]
     mcp = StdioMcpServer(
         command,
         repo_root,

@@ -7,56 +7,66 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+# shellcheck source=tests/lib/ci-steps.sh
+. tests/lib/ci-steps.sh
+BEAM_TEST_SUITE="${BEAM_TEST_SUITE:-beam-fast}"
 
 beam_fast_state_root="$(mktemp -d "${TMPDIR:-/tmp}/beam-fast-state-XXXXXX")"
+# Match the physical paths reported by installed launchers, including macOS /private/var aliases.
+beam_fast_state_root="$(cd "$beam_fast_state_root" && pwd -P)"
 beam_fast_cleanup() {
   rm -rf -- "$beam_fast_state_root"
 }
 trap beam_fast_cleanup EXIT
-export BEAM_BUNDLE_DIR="$beam_fast_state_root/bundles"
 export BEAM_SESSION_ROOT="$beam_fast_state_root/sessions"
 
-bash scripts/check-daemon-safety.sh
-bash scripts/check-task-priority.sh
-bash scripts/check-markdown-links.sh
-bash scripts/check-toolchain-ci-matrix.sh
+run_step "daemon safety checks" bash scripts/check-daemon-safety.sh
+run_step "task priority checks" bash scripts/check-task-priority.sh
+run_step "runtime boundary" python3 tests/test-runtime-boundary.py
+run_step "Markdown links" bash scripts/check-markdown-links.sh
+run_step "skill budget" python3 tests/test-skill-budget.py
+run_quiet_step "toolchain registry validation" python3 scripts/ci-toolchains.py
+run_step "toolchain CI matrix" python3 tests/test-toolchain-ci-matrix.py
+run_step "macOS profile selection" python3 tests/test-ci-macos.py
+run_step "macOS platform driver" python3 tests/test-macos-platform-driver.py
+run_step "toolchain registry" python3 tests/test-toolchain-registry.py
+run_step "toolchain compatibility owner" python3 tests/test-toolchain-compat-owner.py
+run_step "installed MCP smoke harness" python3 tests/test-installed-mcp-smoke.py
+run_step "HTTP bridge reader" python3 tests/test-mcp-http-reader.py
+run_step "pipe line framing" python3 tests/test-pipe-lines.py
+run_step "project SDK binding" python3 tests/test-project-sdk.py
+case "$(uname -s)" in
+  Linux|Darwin) run_step "owned POSIX launcher" bash tests/test-owned-process-posix.sh ;;
+esac
+run_step "fixture workspace evidence" python3 tests/test-fixture-workspace.py
+run_step "extended CI helper" python3 tests/test-extended-ci.py
+run_step "process watchdog" python3 tests/test-process-watchdog.py
+run_step "PID receipt sharing" python3 tests/test-pid-receipts.py
+run_step "CI step logging" python3 tests/test-ci-steps.py
 
-run_quiet_lake_build() {
-  local log
-  log="$(mktemp /tmp/beam-fast-build-log-XXXXXX)"
-  # Keep successful CI logs compact, but print the full Lake output when the build fails.
-  if ! lake build "$@" > "$log" 2>&1; then
-    cat "$log" >&2
-    rm -f "$log"
-    return 1
-  fi
-  rm -f "$log"
-}
+run_quiet_step "defensive validation Git isolation" bash tests/test-validate-defensive.sh
 
-run_quiet_test() {
-  local label="$1"
-  shift
-  local log
-  log="$(mktemp /tmp/beam-fast-test-log-XXXXXX)"
-  if ! "$@" > "$log" 2>&1; then
-    echo "beam-fast test failed: $label" >&2
-    cat "$log" >&2
-    rm -f "$log"
-    return 1
-  fi
-  rm -f "$log"
-}
-
-run_quiet_lake_build \
+run_quiet_step "build runtime and fixtures" lake build \
   Beam.LSP:shared \
+  BeamPrivateSaveGate:shared \
   beam-cli \
   beam-daemon \
+  beam-daemon-fixture \
+  beam-lake-helper-client-fixture \
   lean-beam-mcp \
+  beam-system-contract-test \
+  beam-transaction-test \
+  beam-prune-lock-test \
+  BeamTest.SystemTimeTest \
   BeamTest.Broker.StreamDedupTest \
   BeamTest.Broker.RequestHandleTest \
+  beam-backend-process-test \
+  beam-transport-test \
   beam-broker-protocol-test \
   beam-broker-pending-test \
   beam-broker-document-state-test \
+  beam-closing-model-test \
+  beam-publication-test \
   beam-broker-open-docs-test \
   beam-daemon-smoke-test \
   beam-sync-concurrency-test \
@@ -67,28 +77,99 @@ run_quiet_lake_build \
   beam-cli-daemon-test \
   beam-feedback-test \
   beam-mcp-projection-test \
+  beam-installation-construction-test \
+  beam-installation-manifest-test \
+  beam-installation-lookup-test \
+  beam-installation-stage-fixture \
   beam-mcp-protocol-test
 
-run_quiet_test broker-protocol .lake/build/bin/beam-broker-protocol-test
-run_quiet_test broker-pending .lake/build/bin/beam-broker-pending-test
-run_quiet_test broker-document-state .lake/build/bin/beam-broker-document-state-test
-run_quiet_test broker-open-docs .lake/build/bin/beam-broker-open-docs-test
-run_quiet_test cli-daemon .lake/build/bin/beam-cli-daemon-test
-run_quiet_test feedback .lake/build/bin/beam-feedback-test
-run_quiet_test mcp-projection .lake/build/bin/beam-mcp-projection-test
-run_quiet_test mcp-protocol .lake/build/bin/beam-mcp-protocol-test
-run_quiet_test daemon-smoke .lake/build/bin/beam-daemon-smoke-test
-run_quiet_test sync-concurrency .lake/build/bin/beam-sync-concurrency-test
-run_quiet_test daemon-save-stream .lake/build/bin/beam-daemon-save-stream-test
-run_quiet_test daemon-stream-contract .lake/build/bin/beam-daemon-stream-contract-test
-run_quiet_test sync-result .lake/build/bin/beam-sync-result-test
-run_quiet_test daemon-backend-startup .lake/build/bin/beam-daemon-backend-startup-test
+export BEAM_TEST_INSTALLATION="$beam_fast_state_root/installation"
+export BEAM_TEST_PROJECT="$beam_fast_state_root/project"
+run_quiet_step "stage installed test runtime" python3 tests/installation_fixture.py \
+  "$BEAM_TEST_INSTALLATION" --project "$BEAM_TEST_PROJECT"
+beam_test_cli="$BEAM_TEST_INSTALLATION/bin/lean-beam"
+beam_test_mcp="$BEAM_TEST_INSTALLATION/bin/lean-beam-mcp"
+run_step "session remedy invocations" python3 tests/test-session-remedies.py
+
+# Exercise implicit root discovery at the actual filesystem root, without passing it through argv.
+# A regression must fail within the watchdog budget rather than loop forever at a Windows drive root.
+python3 - "$BEAM_TEST_INSTALLATION" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, "tests/lib")
+from process_watchdog import run_with_watchdog
+
+repo = Path.cwd().resolve()
+root = Path(repo.anchor)
+suffix = ".exe" if sys.platform == "win32" else ""
+cli = (Path(sys.argv[1]) / "libexec" / ("beam-cli" + suffix)).resolve(strict=True)
+has_project = any((root / marker).exists()
+                  for marker in ("lean-toolchain", "lakefile.toml", "lakefile.lean"))
+result = run_with_watchdog([cli, "status"], timeout=20, cwd=root)
+if has_project:
+    assert result.returncode == 0, result
+    status = json.loads(result.stdout)
+    assert status["ok"] and Path(status["result"]["workspace"]).samefile(root), result
+else:
+    assert result.returncode != 0 and "could not infer project root" in result.stderr, result
+print("Filesystem-root project discovery terminated with the expected result")
+PY
+
+run_quiet_step "CLI error boundary" python3 tests/test-cli-errors.py
+run_quiet_step "partial-setup doctor" python3 tests/test-beam-doctor.py
+run_quiet_step "client configuration doctor" python3 tests/test-client-doctor.py
+run_quiet_step "native client configuration doctor" python3 tests/test-client-doctor-native.py
+run_quiet_step system-contracts python3 tests/test-system-contracts.py
+run_quiet_step transaction python3 tests/lib/process_watchdog.py \
+  --timeout 30 -- .lake/build/bin/beam-transaction-test
+run_quiet_step prune-lock python3 tests/lib/process_watchdog.py \
+  --timeout 30 -- .lake/build/bin/beam-prune-lock-test
+run_quiet_step backend-process .lake/build/bin/beam-backend-process-test
+run_quiet_step broker-transport python3 tests/lib/process_watchdog.py \
+  --timeout 30 -- .lake/build/bin/beam-transport-test
+run_quiet_step broker-protocol .lake/build/bin/beam-broker-protocol-test
+run_quiet_step broker-pending .lake/build/bin/beam-broker-pending-test
+run_quiet_step broker-document-state .lake/build/bin/beam-broker-document-state-test
+run_quiet_step closing-model .lake/build/bin/beam-closing-model-test
+run_quiet_step publication-ownership .lake/build/bin/beam-publication-test
+run_quiet_step broker-open-docs .lake/build/bin/beam-broker-open-docs-test
+run_quiet_step worker-recovery python3 tests/test-worker-recovery.py
+run_quiet_step cli-daemon python3 tests/lib/process_watchdog.py \
+  --timeout 90 -- .lake/build/bin/beam-cli-daemon-test
+run_quiet_step interrupt-watcher python3 tests/test-interrupt-watcher.py
+run_quiet_step feedback .lake/build/bin/beam-feedback-test
+run_quiet_step mcp-projection .lake/build/bin/beam-mcp-projection-test
+run_quiet_step installation-manifest python3 tests/test-installation-manifest.py
+run_quiet_step installation-construction python3 tests/test-installation-construction.py
+run_quiet_step nonstandard-toolchain python3 tests/lib/process_watchdog.py \
+  --timeout 180 -- python3 tests/test-nonstandard-toolchain.py
+run_quiet_step installation-lookup python3 tests/test-installation-lookup.py
+run_quiet_step installation-entrypoints python3 tests/test-installation-entrypoints.py
+run_quiet_step lake-helper-lifetime python3 tests/lib/process_watchdog.py \
+  --timeout 180 -- python3 tests/test-lake-helper-lifetime.py
+run_quiet_step lake-save-preflight python3 tests/test-lake-save-preflight.py
+run_quiet_step save-trace-format python3 tests/test-save-trace-format.py
+# Additional gated cancellation schedules need aggregate headroom under load; case deadlines stay bounded.
+run_quiet_step save-finalization python3 tests/lib/process_watchdog.py \
+  --timeout 240 -- python3 tests/test-save-finalization.py
+run_quiet_step mcp-protocol python3 tests/lib/process_watchdog.py \
+  --timeout "${BEAM_MCP_PROTOCOL_TEST_WATCHDOG_SECONDS:-240}" -- \
+  .lake/build/bin/beam-mcp-protocol-test
+run_quiet_step mcp-application python3 tests/test-mcp-application.py
+run_quiet_step daemon-smoke .lake/build/bin/beam-daemon-smoke-test
+run_quiet_step sync-concurrency .lake/build/bin/beam-sync-concurrency-test
+run_quiet_step daemon-save-stream .lake/build/bin/beam-daemon-save-stream-test
+run_quiet_step daemon-stream-contract .lake/build/bin/beam-daemon-stream-contract-test
+run_quiet_step sync-result .lake/build/bin/beam-sync-result-test
+run_quiet_step daemon-backend-startup .lake/build/bin/beam-daemon-backend-startup-test
 
 assert_output_contains() {
   local label="$1"
   local output="$2"
   local expected="$3"
-  if ! printf '%s\n' "$output" | grep -Fq "$expected"; then
+  if ! grep -Fq "$expected" <<< "$output"; then
     echo "expected $label to contain: $expected" >&2
     printf '%s\n' "$output" >&2
     exit 1
@@ -99,7 +180,7 @@ assert_output_omits() {
   local label="$1"
   local output="$2"
   local forbidden="$3"
-  if printf '%s\n' "$output" | grep -Fq "$forbidden"; then
+  if grep -Fq "$forbidden" <<< "$output"; then
     echo "expected $label to omit: $forbidden" >&2
     printf '%s\n' "$output" >&2
     exit 1
@@ -114,7 +195,7 @@ feedback_failure_output() {
   # Capture stderr in memory while discarding any unexpected stdout.
   if output="$(
     printf '%s\n' "$input" \
-      | scripts/lean-beam --root tests/save_olean_project feedback-report --stdin "$@" \
+      | "$beam_test_cli" --root "$BEAM_TEST_PROJECT" feedback-report --stdin "$@" \
           2>&1 > /dev/null
   )"; then
     echo "expected $label" >&2
@@ -123,60 +204,33 @@ feedback_failure_output() {
   printf '%s\n' "$output"
 }
 
-source_tree_commit="$(git rev-parse HEAD 2>/dev/null || true)"
-source_tree_branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-source_tree_dirty=""
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  if [ -n "$(git status --short)" ]; then
-    source_tree_dirty="true"
-  else
-    source_tree_dirty="false"
-  fi
+beam_fast_smoke_start="$(date +%s)"
+printf '[%s] installed CLI and MCP contracts\n' "$BEAM_TEST_SUITE"
+source_tree_commit="$(git rev-parse HEAD)"
+lean_beam_version="$("$beam_test_cli" --version)"
+if [ "${lean_beam_version%%$'\n'*}" != "lean-beam 0.2.0" ]; then
+  echo "expected installed lean-beam version 0.2.0" >&2
+  exit 1
 fi
+assert_output_contains "installed lean-beam --version" "$lean_beam_version" "wrapper: $beam_test_cli"
+assert_output_contains "installed lean-beam --version" "$lean_beam_version" "beam cli: $BEAM_TEST_INSTALLATION/libexec/beam-cli"
+assert_output_contains "installed lean-beam --version" "$lean_beam_version" "runtime payload: "
+assert_output_contains "installed lean-beam --version" "$lean_beam_version" "source commit: $source_tree_commit"
+assert_output_omits "installed lean-beam --version" "$lean_beam_version" "source branch:"
+assert_output_omits "installed lean-beam --version" "$lean_beam_version" "source dirty:"
 
-beam_cli_version="$(.lake/build/bin/beam-cli --version)"
-assert_output_contains "beam-cli --version" "$beam_cli_version" "beam-cli 0.2.0-beta"
-assert_output_contains "beam-cli --version" "$beam_cli_version" "beam home: "
-assert_output_contains "beam-cli --version" "$beam_cli_version" "beam cli: "
-assert_output_contains "beam-cli --version" "$beam_cli_version" ".lake/build/bin/beam-cli"
-if [ -n "$source_tree_commit" ]; then
-  assert_output_contains "beam-cli --version" "$beam_cli_version" "source commit: $source_tree_commit"
-fi
-if [ -n "$source_tree_branch" ] && [ "$source_tree_branch" != "HEAD" ]; then
-  assert_output_contains "beam-cli --version" "$beam_cli_version" "source branch: $source_tree_branch"
-fi
-if [ -n "$source_tree_dirty" ]; then
-  assert_output_contains "beam-cli --version" "$beam_cli_version" "source dirty: $source_tree_dirty"
-fi
-
-lean_beam_version="$(scripts/lean-beam --version)"
-assert_output_contains "lean-beam --version" "$lean_beam_version" "lean-beam 0.2.0-beta"
-assert_output_contains "lean-beam --version" "$lean_beam_version" "wrapper: "
-assert_output_contains "lean-beam --version" "$lean_beam_version" "scripts/lean-beam"
-assert_output_contains "lean-beam --version" "$lean_beam_version" ".lake/build/bin/beam-cli"
-assert_output_contains "lean-beam --version" "$lean_beam_version" "runtime payload: (source tree)"
-if [ -n "$source_tree_commit" ]; then
-  assert_output_contains "lean-beam --version" "$lean_beam_version" "source commit: $source_tree_commit"
-fi
-if [ -n "$source_tree_branch" ] && [ "$source_tree_branch" != "HEAD" ]; then
-  assert_output_contains "lean-beam --version" "$lean_beam_version" "source branch: $source_tree_branch"
-fi
-if [ -n "$source_tree_dirty" ]; then
-  assert_output_contains "lean-beam --version" "$lean_beam_version" "source dirty: $source_tree_dirty"
-fi
-
-lean_beam_help="$(scripts/lean-beam --help)"
+lean_beam_help="$("$beam_test_cli" --help)"
 assert_output_contains "lean-beam --help" "$lean_beam_help" \
-  "lean-beam [--root PATH] run-at"
+  "lean-beam [--pretty] [--root PATH] run-at"
 assert_output_omits "lean-beam --help" "$lean_beam_help" "lean-run-at"
 assert_output_omits "lean-beam --help" "$lean_beam_help" "reset-stats"
 
-if scripts/lean-beam feedback --help > /dev/null 2>&1; then
+if "$beam_test_cli" feedback --help > /dev/null 2>&1; then
   echo "expected obsolete lean-beam feedback command to be rejected" >&2
   exit 1
 fi
 
-feedback_help="$(scripts/lean-beam feedback-report --help)"
+feedback_help="$("$beam_test_cli" feedback-report --help)"
 assert_output_contains "lean-beam feedback-report --help" "$feedback_help" "does not upload or submit feedback"
 assert_output_contains "lean-beam feedback-report --help" "$feedback_help" "input must be a JSON object"
 assert_output_contains "lean-beam feedback-report --help" "$feedback_help" "title, summary, reproduction, expected, actual"
@@ -199,22 +253,22 @@ feedback_unknown_output="$(
 )"
 assert_output_contains "lean-beam feedback-report unknown input" "$feedback_unknown_output" "feedback input accepts no undeclared fields: confidental"
 
-feedback_smoke_input='{"title":"CLI feedback fixture","kind":"bug","severity":"medium","summary":"Smoke report.","reproduction":"scripts/lean-beam feedback-report --stdin","expected":"A report card is returned.","actual":"A report card is returned."}'
-feedback_smoke_output="$(printf '%s\n' "$feedback_smoke_input" | scripts/lean-beam --root tests/save_olean_project feedback-report --stdin)"
+feedback_smoke_input='{"title":"CLI feedback fixture","kind":"bug","severity":"medium","summary":"Smoke report.","reproduction":"lean-beam feedback-report --stdin","expected":"A report card is returned.","actual":"A report card is returned."}'
+feedback_smoke_output="$(printf '%s\n' "$feedback_smoke_input" | "$beam_test_cli" --root "$BEAM_TEST_PROJECT" feedback-report --stdin)"
 assert_output_contains "lean-beam feedback-report" "$feedback_smoke_output" '"markdown"'
 assert_output_contains "lean-beam feedback-report" "$feedback_smoke_output" 'CLI feedback fixture'
-assert_output_contains "lean-beam feedback-report" "$feedback_smoke_output" '"kind": "bug"'
-assert_output_contains "lean-beam feedback-report" "$feedback_smoke_output" '"severity": "medium"'
+printf '%s\n' "$feedback_smoke_output" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["metadata"]["kind"] == "bug"'
+printf '%s\n' "$feedback_smoke_output" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["metadata"]["severity"] == "medium"'
 assert_output_contains "lean-beam feedback-report" "$feedback_smoke_output" '"daemon"'
 assert_output_contains "lean-beam feedback-report" "$feedback_smoke_output" 'Review before posting publicly'
 assert_output_contains "lean-beam feedback-report" "$feedback_smoke_output" 'Beam does not submit feedback automatically'
 
 feedback_confidential_secret='PRIVATE_CLI_CODE_57de'
-feedback_confidential_input="{\"title\":\"CLI confidential feedback fixture\",\"summary\":\"Private workspace report.\",\"reproduction\":\"scripts/lean-beam feedback-report --stdin\",\"expected\":\"A confidential report card is returned.\",\"actual\":\"A confidential report card is returned.\",\"request\":{\"source\":\"$feedback_confidential_secret\"},\"confidential\":true}"
-feedback_confidential_output="$(printf '%s\n' "$feedback_confidential_input" | scripts/lean-beam --root tests/save_olean_project feedback-report --stdin)"
-assert_output_contains "lean-beam confidential feedback" "$feedback_confidential_output" '"confidential": true'
+feedback_confidential_input="{\"title\":\"CLI confidential feedback fixture\",\"summary\":\"Private workspace report.\",\"reproduction\":\"lean-beam feedback-report --stdin\",\"expected\":\"A confidential report card is returned.\",\"actual\":\"A confidential report card is returned.\",\"request\":{\"source\":\"$feedback_confidential_secret\"},\"confidential\":true}"
+feedback_confidential_output="$(printf '%s\n' "$feedback_confidential_input" | "$beam_test_cli" --root "$BEAM_TEST_PROJECT" feedback-report --stdin)"
+printf '%s\n' "$feedback_confidential_output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["metadata"]["confidential"] is True'
 assert_output_contains "lean-beam confidential feedback" "$feedback_confidential_output" 'do not post this report publicly'
-assert_output_contains "lean-beam confidential feedback" "$feedback_confidential_output" '"collection_warnings": []'
+printf '%s\n' "$feedback_confidential_output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["collection_warnings"] == []'
 assert_output_omits "lean-beam confidential feedback" "$feedback_confidential_output" "$feedback_confidential_secret"
 assert_output_omits "lean-beam confidential feedback" "$feedback_confidential_output" '"openFiles"'
 assert_output_omits "lean-beam confidential feedback" "$feedback_confidential_output" '"daemon"'
@@ -228,10 +282,9 @@ if [ -e "$feedback_confidential_non_project_root/lakefile.lean" ] \
 fi
 feedback_confidential_non_project_root_output="$(
   printf '%s\n' "$feedback_confidential_input" \
-    | scripts/lean-beam --root "$feedback_confidential_non_project_root" feedback-report --stdin
+    | "$beam_test_cli" --root "$feedback_confidential_non_project_root" feedback-report --stdin
 )"
-assert_output_contains "lean-beam confidential feedback without project root" \
-  "$feedback_confidential_non_project_root_output" '"confidential": true'
+printf '%s\n' "$feedback_confidential_non_project_root_output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["metadata"]["confidential"] is True'
 assert_output_omits "lean-beam confidential feedback without project root" \
   "$feedback_confidential_non_project_root_output" "$feedback_confidential_non_project_root"
 
@@ -241,108 +294,23 @@ feedback_confidential_error_output="$(
 )"
 assert_output_contains "lean-beam confidential feedback --no-redact" "$feedback_confidential_error_output" "'confidential' cannot be combined with --no-redact"
 
-mcp_bin_version="$(.lake/build/bin/lean-beam-mcp --version)"
-assert_output_contains "lean-beam-mcp binary --version" "$mcp_bin_version" "lean-beam-mcp 0.2.0-beta"
-assert_output_contains "lean-beam-mcp binary --version" "$mcp_bin_version" "mcp protocol: 2026-07-28"
-assert_output_contains "lean-beam-mcp binary --version" "$mcp_bin_version" "server binary: "
+mcp_wrapper_version="$("$beam_test_mcp" --version)"
+if [ "${mcp_wrapper_version%%$'\n'*}" != "lean-beam-mcp 0.2.0" ]; then
+  echo "expected installed lean-beam-mcp version 0.2.0" >&2
+  exit 1
+fi
+assert_output_contains "installed MCP --version" "$mcp_wrapper_version" "mcp protocol: 2026-07-28"
+assert_output_contains "installed MCP --version" "$mcp_wrapper_version" "wrapper: $beam_test_mcp"
+assert_output_contains "installed MCP --version" "$mcp_wrapper_version" "server binary: $BEAM_TEST_INSTALLATION/libexec/lean-beam-mcp"
+assert_output_contains "installed MCP --version" "$mcp_wrapper_version" "source commit: $source_tree_commit"
 
-mcp_wrapper_version="$(scripts/lean-beam-mcp --version)"
-assert_output_contains "lean-beam-mcp wrapper --version" "$mcp_wrapper_version" "lean-beam-mcp 0.2.0-beta"
-assert_output_contains "lean-beam-mcp wrapper --version" "$mcp_wrapper_version" "wrapper: "
-assert_output_contains "lean-beam-mcp wrapper --version" "$mcp_wrapper_version" "scripts/lean-beam-mcp"
-assert_output_contains "lean-beam-mcp wrapper --version" "$mcp_wrapper_version" "server binary: "
-assert_output_contains "lean-beam-mcp wrapper --version" "$mcp_wrapper_version" ".lake/build/bin/lean-beam-mcp"
-assert_output_contains "lean-beam-mcp wrapper --version" "$mcp_wrapper_version" "runtime payload: (source tree)"
-if [ -n "$source_tree_commit" ]; then
-  assert_output_contains "lean-beam-mcp wrapper --version" "$mcp_wrapper_version" "source commit: $source_tree_commit"
-fi
-if [ -n "$source_tree_branch" ] && [ "$source_tree_branch" != "HEAD" ]; then
-  assert_output_contains "lean-beam-mcp wrapper --version" "$mcp_wrapper_version" "source branch: $source_tree_branch"
-fi
-if [ -n "$source_tree_dirty" ]; then
-  assert_output_contains "lean-beam-mcp wrapper --version" "$mcp_wrapper_version" "source dirty: $source_tree_dirty"
-fi
-
-mcp_stdio_timeout="${BEAM_MCP_STDIO_TIMEOUT:-60}"
-mcp_stdio_env=()
-if [ "${BEAM_MCP_STDIO_SERVER_TRACE:-1}" != "0" ]; then
-  mcp_stdio_env+=("BEAM_MCP_SERVER_TRACE=1")
-  mcp_stdio_env+=("LEAN_BEAM_BROKER_WAIT_DIAGNOSTICS_WATCHDOG_MS=${BEAM_MCP_STDIO_WAIT_DIAGNOSTICS_WATCHDOG_MS:-10000}")
-fi
-env ${mcp_stdio_env[@]+"${mcp_stdio_env[@]}"} \
-  python3 tests/test-mcp-stdio.py \
-    --iterations 1 \
-    --restart-cycles 1 \
-    --timeout "$mcp_stdio_timeout" \
-    > /dev/null
 mcp_http_timeout="${BEAM_MCP_HTTP_TIMEOUT:-60}"
 python3 tests/test-mcp-http-bridge.py --timeout "$mcp_http_timeout" > /dev/null
-mcp_self_check_timeout="${BEAM_MCP_SELF_CHECK_TIMEOUT_MS:-120000}"
-(cd tests/save_olean_project && \
-  LEAN_BEAM_MCP_SELF_CHECK_TIMEOUT_MS="$mcp_self_check_timeout" \
-    ../../scripts/lean-beam-mcp --self-check PositionEmptyLine.lean > /dev/null)
-
-self_check_timeout_dir="$(mktemp -d /tmp/lean-beam-mcp-self-check-timeout-XXXXXX)"
-self_check_timeout_err="$(mktemp /tmp/lean-beam-mcp-self-check-timeout-err-XXXXXX)"
-self_check_fake_cli="$self_check_timeout_dir/beam-cli"
-self_check_fake_cli_pid="$self_check_timeout_dir/beam-cli.pid"
-# shellcheck disable=SC2016 # Keep fake-script variables unexpanded until the fake CLI runs.
-printf '%s\n' \
-  '#!/usr/bin/env sh' \
-  'printf "%s\n" "$$" > "$LEAN_BEAM_FAKE_CLI_PID"' \
-  'sleep 30' \
-  > "$self_check_fake_cli"
-chmod +x "$self_check_fake_cli"
-if (cd tests/save_olean_project && \
-    LEAN_BEAM_MCP_SELF_CHECK_TIMEOUT_MS=10000 \
-    LEAN_BEAM_FAKE_CLI_PID="$self_check_fake_cli_pid" \
-    ../../.lake/build/bin/lean-beam-mcp \
-      --beam-cli "$self_check_fake_cli" --self-check PositionEmptyLine.lean \
-    > /dev/null 2>"$self_check_timeout_err"); then
-  echo "expected MCP self-check to time out while lazily starting lean_sync" >&2
-  if [ -s "$self_check_fake_cli_pid" ]; then
-    kill "$(cat "$self_check_fake_cli_pid")" 2> /dev/null || true
-  fi
-  rm -rf -- "$self_check_timeout_dir"
-  rm -f "$self_check_timeout_err"
-  exit 1
-fi
-if ! grep -Fq \
-    'timed out after 10000 ms waiting for lean-beam-mcp self-check lean_sync response' \
-    "$self_check_timeout_err"; then
-  echo "expected MCP self-check timeout to identify the lean_sync phase" >&2
-  cat "$self_check_timeout_err" >&2
-  if [ -s "$self_check_fake_cli_pid" ]; then
-    kill "$(cat "$self_check_fake_cli_pid")" 2> /dev/null || true
-  fi
-  rm -rf -- "$self_check_timeout_dir"
-  rm -f "$self_check_timeout_err"
-  exit 1
-fi
-if [ -s "$self_check_fake_cli_pid" ]; then
-  kill "$(cat "$self_check_fake_cli_pid")" 2> /dev/null || true
-fi
-rm -rf -- "$self_check_timeout_dir"
-rm -f "$self_check_timeout_err"
-
-self_check_missing_file_err="$(mktemp /tmp/lean-beam-mcp-self-check-missing-file-XXXXXX)"
-if (cd tests/save_olean_project && \
-    ../../scripts/lean-beam-mcp --self-check DoesNotExist.lean \
-      > /dev/null 2>"$self_check_missing_file_err"); then
-  echo "expected MCP self-check to reject a missing Lean file" >&2
-  rm -f "$self_check_missing_file_err"
-  exit 1
-fi
-if ! grep -Eiq 'No such file|failed to canonicalize|does not exist' "$self_check_missing_file_err"; then
-  echo "expected missing-file MCP self-check failure to explain the path error" >&2
-  cat "$self_check_missing_file_err" >&2
-  rm -f "$self_check_missing_file_err"
-  exit 1
-fi
-rm -f "$self_check_missing_file_err"
+python3 tests/lib/process_watchdog.py --timeout "${BEAM_MCP_SMOKE_WATCHDOG_SECONDS:-600}" -- \
+  python3 tests/lib/installed-mcp-smoke.py "$beam_test_mcp" "$BEAM_TEST_PROJECT" > /dev/null
 
 mcp_removed_root_err="$(mktemp /tmp/lean-beam-mcp-removed-root-XXXXXX)"
-if scripts/lean-beam-mcp --root tests/save_olean_project \
+if "$beam_test_mcp" --root "$BEAM_TEST_PROJECT" \
     > /dev/null 2>"$mcp_removed_root_err"; then
   echo "expected lean-beam-mcp to reject the removed --root option" >&2
   rm -f "$mcp_removed_root_err"
@@ -358,7 +326,7 @@ rm -f "$mcp_removed_root_err"
 
 cli_non_workspace_root="$(mktemp -d /tmp/beam-cli-non-workspace-root-XXXXXX)"
 cli_non_workspace_err="$(mktemp /tmp/beam-cli-non-workspace-root-err-XXXXXX)"
-if .lake/build/bin/beam-cli --root "$cli_non_workspace_root" doctor lean \
+if "$beam_test_cli" --root "$cli_non_workspace_root" serve \
     > /dev/null 2>"$cli_non_workspace_err"; then
   echo "expected beam-cli Lean root validation to reject a non-workspace root" >&2
   rm -rf -- "$cli_non_workspace_root"
@@ -378,16 +346,19 @@ rm -f "$cli_non_workspace_err"
 python3 - <<'PY'
 import json
 import os
-import select
+import time
 import subprocess
 import sys
 
+sys.path.insert(0, "tests")
+from lib.pipe_lines import PipeLineReader
+
 REQUEST_TIMEOUT_SECONDS = int(os.environ.get("BEAM_MCP_SMOKE_REQUEST_TIMEOUT", "60"))
 SHUTDOWN_TIMEOUT_SECONDS = int(os.environ.get("BEAM_MCP_SMOKE_SHUTDOWN_TIMEOUT", "30"))
-workspace = {"root": os.path.abspath("tests/save_olean_project")}
+workspace = {"root": os.environ["BEAM_TEST_PROJECT"]}
 
 proc = subprocess.Popen(
-    ["scripts/lean-beam-mcp"],
+    [os.path.join(os.environ["BEAM_TEST_INSTALLATION"], "bin", "lean-beam-mcp")],
     stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
@@ -395,6 +366,7 @@ proc = subprocess.Popen(
     encoding="utf-8",
     bufsize=1,
 )
+stdout_lines = PipeLineReader(proc.stdout)
 
 def fail(message):
     proc.kill()
@@ -409,15 +381,16 @@ def request(payload):
     expected_id = payload.get("id")
     proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
     proc.stdin.flush()
+    deadline = time.monotonic() + REQUEST_TIMEOUT_SECONDS
     while True:
-        ready, _, _ = select.select([proc.stdout], [], [], REQUEST_TIMEOUT_SECONDS)
-        if not ready:
+        try:
+            line = stdout_lines.read_line(deadline=deadline)
+        except TimeoutError:
             method = payload.get("method")
             fail(f"timed out after {REQUEST_TIMEOUT_SECONDS}s waiting for MCP response id={expected_id} method={method}")
-        line = proc.stdout.readline()
         if not line:
             fail(f"missing MCP response for {payload}")
-        message = json.loads(line)
+        message = json.loads(line.decode("utf-8"))
         if message.get("id") == expected_id:
             return message
 
@@ -456,7 +429,6 @@ todo = request({
             "end_line": 14,
             "end_character": 0,
             "kinds": ["sorry"],
-            "suggest": "none",
             "workspace": workspace,
         },
     },
@@ -520,7 +492,7 @@ if (
     sys.exit(1)
 
 server_version_content = server_version.get("result", {}).get("structuredContent", {})
-if not server_version_content.get("wrapper", "").endswith("scripts/lean-beam-mcp"):
+if not server_version_content.get("wrapper", "").endswith("/bin/lean-beam-mcp"):
     print(f"expected wrapper-launched MCP beam_version to report wrapper path: {server_version}", file=sys.stderr)
     proc.kill()
     sys.exit(1)
@@ -529,14 +501,8 @@ if expected_commit and server_version_content.get("source_commit") != expected_c
     print(f"expected wrapper-launched MCP beam_version to report source_commit={expected_commit}: {server_version}", file=sys.stderr)
     proc.kill()
     sys.exit(1)
-expected_branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
-if expected_branch and expected_branch != "HEAD" and server_version_content.get("source_branch") != expected_branch:
-    print(f"expected wrapper-launched MCP beam_version to report source_branch={expected_branch}: {server_version}", file=sys.stderr)
-    proc.kill()
-    sys.exit(1)
-status = subprocess.run(["git", "status", "--short"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-if status.returncode == 0 and server_version_content.get("source_dirty") is not bool(status.stdout.strip()):
-    print(f"expected wrapper-launched MCP beam_version to report source_dirty={bool(status.stdout.strip())}: {server_version}", file=sys.stderr)
+if "source_branch" in server_version_content or "source_dirty" in server_version_content:
+    print(f"installed identity must come from its manifest, not a surrounding checkout: {server_version}", file=sys.stderr)
     proc.kill()
     sys.exit(1)
 if server_version_content.get("runtime_active") is not False:
@@ -553,11 +519,6 @@ if len(todo_items) != 1 or todo_items[0].get("kind") != "sorry":
 
 if todo_items[0].get("run_at_position") != {"line": 13, "character": 2}:
     print(f"unexpected MCP todo run_at_position: {todo}", file=sys.stderr)
-    proc.kill()
-    sys.exit(1)
-
-if "run_at_text" in todo_items[0]:
-    print(f"expected MCP todo suggest=none to omit run_at_text: {todo}", file=sys.stderr)
     proc.kill()
     sys.exit(1)
 
@@ -626,3 +587,6 @@ if code != 0:
     print(f"expected MCP smoke server to exit cleanly, got {code}\nstderr:\n{stderr}", file=sys.stderr)
     sys.exit(1)
 PY
+
+printf '[%s] installed CLI and MCP contracts finished in %ss\n' \
+  "$BEAM_TEST_SUITE" "$(( $(date +%s) - beam_fast_smoke_start ))"

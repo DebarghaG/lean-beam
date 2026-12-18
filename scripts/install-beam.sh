@@ -6,7 +6,7 @@
 
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$repo_root/scripts/shared-lib.sh"
 . "$repo_root/scripts/install-lib.sh"
 # shellcheck source=scripts/install-locations.sh
@@ -28,43 +28,62 @@ opencode_skills_home=""
 vibe_home=""
 vibe_skills_home=""
 vibe_mcp_config=""
+agy_home=""
+agy_config_dir=""
+agy_skills_home=""
+agy_mcp_config=""
+agy_physical_config=""
+agy_approved_config=""
+agy_plan_token=""
 bin_home=""
 install_root=""
 versions_root=""
 current_root=""
-state_root=""
-install_bundles_root=""
 beam_cli="$repo_root/.lake/build/bin/beam-cli"
+construction_tool="$repo_root/.lake/build/bin/beam-install-runtime"
 installer_cmd="./scripts/install-beam.sh"
 install_codex_skills=0
 install_claude_skills=0
 install_pi_skills=0
 install_opencode_skills=0
 install_vibe_skills=0
-install_rocq_skill=0
+install_agy_skills=0
 register_codex_mcp=0
 register_claude_mcp=0
 register_opencode_mcp=0
 register_vibe_mcp=0
+register_agy_mcp=0
+mcp_toolset="full"
 install_all_validated=0
+add_to_current=0
 dont_ask=0
 toolchain_selection_explicit=0
-skill_selection_explicit=0
-mcp_registration_explicit=0
+agent_selection_explicit=0
 runtime_writes_approved=0
 bin_writes_approved=0
 source_build_approved=0
 requested_toolchains=()
 requested_custom_toolchains=()
+added_toolchains=()
+added_custom_toolchains=()
 installed_skill_targets=()
 registered_mcp_targets=()
 manual_mcp_targets=()
 approved_write_homes=()
 approved_write_home_count=0
 prepared_repo_toolchain=""
+prepared_frontend_prefix=""
+prepared_frontend_toolchain=""
+prepared_frontend_sdk=""
 prepared_selected_toolchains=()
 prepared_custom_toolchains=()
-prepared_release_line_toolchains=()
+prepared_download_toolchains=()
+prepared_local_toolchains=()
+prepared_active_toolchains=()
+prepared_active_identity=""
+track_active_installation=0
+validated_toolchains=()
+compatible_release_lines=()
 prepared_payload_id=""
 prepared_version_root=""
 prepared_source_commit=""
@@ -80,6 +99,19 @@ skill_owner_marker=".lean-beam-skill"
 install_lock_dir=""
 install_lock_owned=0
 active_staging_root=""
+active_toml_stage=""
+active_toml_tmp=""
+active_claude_backup_dir=""
+active_claude_backup=""
+active_claude_config=""
+active_claude_home=""
+active_claude_restore_ready=0
+active_skill_parent=""
+active_skill_staging_dir=""
+active_skill_staged=""
+active_skill_previous=""
+active_skill_label=""
+active_skill_target=""
 
 set_bin_home() {
   bin_home="$1"
@@ -89,8 +121,6 @@ set_install_root() {
   install_root="$1"
   versions_root="$install_root/versions"
   current_root="$install_root/current"
-  state_root="$install_root/state"
-  install_bundles_root="$state_root/install-bundles"
   install_lock_dir="$install_root/.install-lock"
 }
 
@@ -127,28 +157,29 @@ set_vibe_home() {
   vibe_mcp_config="$vibe_home/config.toml"
 }
 
+set_agy_home() {
+  agy_home="$1"
+  agy_config_dir="$agy_home/.gemini/config"
+  agy_skills_home="$agy_config_dir/skills"
+  agy_mcp_config="$agy_config_dir/mcp_config.json"
+  agy_approved_config=""
+  agy_plan_token=""
+}
+
 set_bin_home "${BEAM_BIN_HOME:-$HOME/.local/bin}"
 set_install_root "${BEAM_INSTALL_ROOT:-$HOME/.local/share/beam}"
 set_codex_home "${CODEX_HOME:-$HOME/.codex}"
 set_claude_home "${CLAUDE_HOME:-$HOME/.claude}"
 set_claude_mcp_user_config "${BEAM_CLAUDE_MCP_CONFIG:-$HOME/.claude.json}"
 set_pi_home "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
-set_opencode_config_dir "${OPENCODE_CONFIG_DIR:-$HOME/.config/opencode}"
+set_opencode_config_dir "${OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode}"
 set_vibe_home "${VIBE_HOME:-$HOME/.vibe}"
+set_agy_home "${BEAM_AGY_HOME:-$HOME}"
 
 runtime_payload_spec=(
-  "required|rootFiles|Beam.lean|Beam.lean"
-  "required|rootFiles|lakefile.lean|lakefile.lean"
-  "required|rootFiles|lake-manifest.json|lake-manifest.json"
-  "required|rootFiles|lean-toolchain|lean-toolchain"
-  "required|rootFiles|validated-lean-toolchains|validated-lean-toolchains"
-  "required|rootFiles|compatible-lean-release-lines|compatible-lean-release-lines"
-  "generated|rootFiles|custom-lean-toolchains|custom-lean-toolchains"
-  "required|sourceDirs|Beam|Beam"
+  "required|rootFiles|LICENSE|LICENSE"
   "required|runtimePaths|.lake/build/bin/beam-cli|libexec/beam-cli"
-  "required|runtimePaths|.lake/build/bin/beam-daemon|libexec/beam-daemon"
   "required|runtimePaths|.lake/build/bin/lean-beam-mcp|libexec/lean-beam-mcp"
-  "required|runtimePaths|.lake/build/lib/$beam_lsp_plugin_shared_lib|libexec/$beam_lsp_plugin_shared_lib"
   "required|wrapperPaths|scripts/lean-beam|bin/lean-beam"
   "required|wrapperPaths|scripts/lean-beam-search|bin/lean-beam-search"
   "required|wrapperPaths|scripts/lean-beam-mcp|bin/lean-beam-mcp"
@@ -162,32 +193,42 @@ Usage:
 Installs the local beam command wrappers and self-contained runtime under:
   $install_root
 
-With no flags, an interactive install asks which Lean toolchains, Lean agent skills, and MCP
-clients to set up before showing the write plan. Press Enter through the setup prompts for the
-minimal runtime install:
+An interactive install asks which Lean toolchains to build Beam for and which coding agents to
+configure. Press Enter to accept the suggested Lean versions or skip agent setup. Agent-selection
+flags replace the agent prompt and request only the specified skill or MCP actions.
+The installer provides:
   - $bin_home/lean-beam
   - $bin_home/lean-beam-search
   - $bin_home/lean-beam-mcp
-  - one prebuilt toolchain build for the repo-pinned Lean toolchain
+  - one Beam runtime per selected Lean version
 
-With --dont-ask and no agent flags, this does not install agent skills.
+By default, Beam is built for compatible Lean versions already installed through Elan.
+Select an exact version to allow Elan to download its SDK if needed.
+
+With --dont-ask and no agent flags, this skips agent setup.
 
 Optional flags:
   --dont-ask    do not prompt before Beam-owned filesystem edits
   --don't-ask   alias for --dont-ask
   --yes         alias for --dont-ask
-  --toolchain    prebuild one validated or release-line-compatible Lean toolchain; may be repeated
+  --toolchain <name>
+                build and install Beam for an exact Lean toolchain, including RCs
+                and patches in supported release lines; may be repeated
   --custom-toolchain
-                prebuild and accept one explicit custom Lean toolchain; may be repeated
+                build and install Beam for an explicit custom Lean toolchain; may be repeated
+  --add-toolchain <version>
+                add an exact Lean version to the current Beam targets; may be repeated
+  --add-custom-toolchain <name>
+                add a linked Lean toolchain to the current Beam targets; may be repeated
   --all-validated
-                prebuild every exact validated Lean toolchain
+                build and install Beam for the versions listed by this checkout
   --codex       install bundled Lean skill into $codex_skills_home
   --claude      install bundled Lean skill into $claude_skills_home
   --pi          install bundled Lean skill into $pi_skills_home
   --opencode    install bundled Lean skill into $opencode_skills_home
   --vibe        install bundled Lean skill into $vibe_skills_home
+  --agy         install bundled Lean skill into $agy_skills_home
   --all-skills  install bundled Lean skill for every supported agent target
-  --rocq-skill  also install the optional Rocq skill for the selected agent target(s)
   --codex-mcp   register lean-beam-mcp with Codex
   --codex-home  Codex home for --codex and --codex-mcp
   --claude-mcp  register lean-beam-mcp with Claude Code user config
@@ -198,9 +239,13 @@ Optional flags:
   --opencode-config-dir
                 OpenCode config directory for --opencode skills
   --pi-home     Pi Agent home for --pi
-  --vibe-mcp    register lean-beam-mcp in the Mistral Vibe config
-  --vibe-home   Mistral Vibe home for --vibe and --vibe-mcp
-  --all-mcp     register Codex/Claude/Mistral Vibe MCP and show OpenCode MCP setup
+  --vibe-mcp    show the Mistral Vibe TOML entry for adding lean-beam-mcp
+  --vibe-home   Mistral Vibe home for --vibe skills
+  --agy-mcp     register lean-beam-mcp with Antigravity
+  --agy-home    Antigravity home directory (contains .gemini/config) for --agy and --agy-mcp
+  --all-mcp     register Codex/Claude/Antigravity MCP and show OpenCode/Mistral Vibe MCP setup
+  --mcp-toolset <full|core>
+                MCP toolset to register (default: full; core exposes 11 core tools)
   -h, --help    show this help
 
 Environment:
@@ -209,32 +254,17 @@ Environment:
   CODEX_HOME           override the Codex home used by --codex and --codex-mcp
   CLAUDE_HOME          override the Claude home used by --claude
   PI_CODING_AGENT_DIR  override the Pi Agent home used by --pi
+  XDG_CONFIG_HOME      base directory for the default OpenCode config directory
   OPENCODE_CONFIG_DIR  override the OpenCode config directory used by --opencode
-  VIBE_HOME            override the Mistral Vibe home used by --vibe and --vibe-mcp
+  VIBE_HOME            override the Mistral Vibe home used by --vibe
+  BEAM_AGY_HOME        override the Antigravity home directory used by --agy and --agy-mcp
   BEAM_CLAUDE_MCP_CONFIG
                         override the Claude Code user .claude.json path used by --claude-mcp
 
 Requirements:
-  elan must be on PATH so the installer can prebuild the selected Lean bundle(s)
+  elan must be on PATH so the installer can resolve the selected Lean toolchains
   custom toolchains must already be known to elan, for example through elan toolchain link
 EOF
-}
-
-skill_install_names() {
-  if [ "$install_rocq_skill" -eq 1 ]; then
-    printf 'lean-beam, rocq-beam\n'
-  else
-    printf 'lean-beam\n'
-  fi
-}
-
-skill_install_path_summary() {
-  local skills_home="$1"
-  if [ "$install_rocq_skill" -eq 1 ]; then
-    printf '%s/{lean-beam,rocq-beam}\n' "$skills_home"
-  else
-    printf '%s/lean-beam\n' "$skills_home"
-  fi
 }
 
 confirm_edit() {
@@ -418,7 +448,7 @@ ensure_install_root_claimable() {
     [ -n "$entry" ] || continue
     base="$(basename "$entry")"
     case "$base" in
-      current|versions|state|"$install_root_marker"|.staging-*|.link-swap-*|.install-lock)
+      current|versions|"$install_root_marker"|.staging-*|.link-swap-*|.install-lock)
         ;;
       *)
         die "refusing to claim install root with unrecognized existing path: $entry"
@@ -452,29 +482,83 @@ ensure_install_root_ready() {
 release_install_lock() {
   if [ "$install_lock_owned" -eq 1 ]; then
     if [ -d "$install_lock_dir" ]; then
-      rm -f -- "$install_lock_dir/pid"
-      rmdir "$install_lock_dir" 2>/dev/null || true
+      if ! rm -f -- "$install_lock_dir/pid"; then
+        echo "failed to remove Beam install lock PID file: $install_lock_dir/pid" >&2
+        return 1
+      fi
+      if ! rmdir "$install_lock_dir"; then
+        echo "failed to release Beam install lock: $install_lock_dir; remaining contents were preserved" >&2
+        return 1
+      fi
     fi
     install_lock_owned=0
   fi
+}
+
+install_signal_cleanup_traps() {
+  trap 'cleanup_install 130; exit 130' INT
+  trap 'cleanup_install 143; exit 143' TERM
 }
 
 acquire_install_lock() {
   require_path_within "$install_lock_dir" "$install_root" "install lock"
   if mkdir "$install_lock_dir"; then
     install_lock_owned=1
-    trap 'release_install_lock' EXIT
+    trap 'cleanup_install "$?" || exit "$?"' EXIT
+    install_signal_cleanup_traps
     printf '%s\n' "$$" >"$install_lock_dir/pid"
   else
     die "another Beam install appears to be running: $install_lock_dir"
   fi
 }
 
-cleanup_failed_install() {
-  release_install_lock
-  if [ -n "$active_staging_root" ]; then
-    remove_owned_staging_dir "$active_staging_root"
+cleanup_install() {
+  local status="$1"
+  trap - EXIT INT TERM
+  if [ -n "$active_toml_stage" ]; then
+    cleanup_toml_stage "$active_toml_stage" "$active_toml_tmp"
   fi
+  if [ -n "$active_claude_backup_dir" ]; then
+    if [ "$active_claude_restore_ready" -eq 1 ] && [ "$status" -ne 0 ] && [ -f "$active_claude_backup" ] && ! cmp -s "$active_claude_backup" "$active_claude_config"; then
+      if ! mv -f "$active_claude_backup" "$active_claude_home/"; then
+        echo "failed to restore Claude Code MCP config; original config retained at $active_claude_backup" >&2
+        active_claude_backup_dir=""
+        active_claude_backup=""
+        active_claude_config=""
+        active_claude_home=""
+        active_claude_restore_ready=0
+      fi
+    fi
+    if [ -n "$active_claude_backup_dir" ]; then
+      cleanup_claude_backup "$active_claude_backup_dir" "$active_claude_backup"
+    fi
+  fi
+  if [ -n "$active_skill_staging_dir" ]; then
+    if [ "$status" -ne 0 ] && [ -d "$active_skill_previous" ] \
+      && { [ -d "$active_skill_staged" ] || [ ! -d "$active_skill_target" ]; }; then
+      if ! mv -n "$active_skill_previous" "$active_skill_parent/" || [ -d "$active_skill_previous" ]; then
+        rm -rf -- "$active_skill_staged"
+        echo "could not restore $active_skill_label skill at $active_skill_target; previous skill retained at $active_skill_previous" >&2
+        active_skill_staging_dir=""
+      fi
+    fi
+    if [ -n "$active_skill_staging_dir" ]; then
+      rm -rf -- "$active_skill_staging_dir"
+    fi
+    clear_active_skill_state
+  fi
+  # Keep the install lock until owned staging cleanup has finished. A cleanup validator may
+  # exit, so isolate it without replacing the original operation's status or skipping release.
+  if [ -n "$active_staging_root" ]; then
+    if ! (remove_owned_staging_dir "$active_staging_root"); then
+      echo "failed to remove Beam install staging directory: $active_staging_root" >&2
+      if [ "$status" -eq 0 ]; then status=1; fi
+    fi
+  fi
+  if ! release_install_lock; then
+    if [ "$status" -eq 0 ]; then status=1; fi
+  fi
+  return "$status"
 }
 
 symlink_target_text() {
@@ -494,11 +578,25 @@ symlink_target_text() {
   esac
 }
 
+# Canonical spelling of a path whose trailing components may not exist yet: resolve the nearest
+# existing directory physically (for example macOS's /tmp -> /private/tmp) and keep the rest.
+canonical_path_text() {
+  local parent="$1"
+  local suffix=""
+  while [ ! -d "$parent" ]; do
+    suffix="/$(basename "$parent")$suffix"
+    parent="$(dirname "$parent")"
+  done
+  parent="$(cd -P "$parent" && pwd)" || return 1
+  printf '%s%s\n' "$parent" "$suffix"
+}
+
 ensure_beam_symlink_or_absent() {
   local path="$1"
   local root="$2"
   local label="$3"
   local target=""
+  local canonical_root=""
   require_path_within "$path" "$root" "$label"
   if [ ! -e "$path" ] && [ ! -L "$path" ]; then
     return 0
@@ -510,7 +608,12 @@ ensure_beam_symlink_or_absent() {
     die "refusing to replace non-Beam path at $path"
   fi
   target="$(symlink_target_text "$path")"
-  require_path_within "$target" "$install_root" "$label target"
+  # Resolve directory aliases before checking ownership. Missing members remain repairable,
+  # including a wrapper through a missing current generation or a deleted install root. This
+  # checks ownership for replacing a launcher, not admission to execute the damaged installation.
+  target="$(canonical_path_text "$target")" || return 1
+  canonical_root="$(canonical_path_text "$install_root")" || return 1
+  require_path_within "$target" "$canonical_root" "$label target"
 }
 
 remove_owned_staging_dir() {
@@ -557,6 +660,8 @@ replace_symlink_atomically() {
   local link_dir=""
   local tmp_dir=""
   local tmp_link=""
+  local no_follow="-T"
+  local status=0
   require_absolute_path "$target" "$label target"
   ensure_beam_symlink_or_absent "$link_path" "$allowed_root" "$label"
   link_dir="$(dirname "$link_path")"
@@ -567,9 +672,19 @@ replace_symlink_atomically() {
   require_path_within "$tmp_dir" "$link_dir" "$label temp dir"
   tmp_link="$tmp_dir/link"
   ln -s "$target" "$tmp_link"
-  rm -f -- "$link_path"
-  mv "$tmp_link" "$link_path"
+  # The temporary link is on the same filesystem. Replace the directory entry
+  # with one rename; ordinary mv follows an existing link to a directory.
+  case "$(uname -s)" in
+    Darwin) no_follow="-h" ;;
+  esac
+  if mv -f "$no_follow" "$tmp_link" "$link_path"; then
+    :
+  else
+    status=$?
+    rm -f -- "$tmp_link"
+  fi
   rmdir "$tmp_dir"
+  return "$status"
 }
 
 verify_publish_targets() {
@@ -601,43 +716,58 @@ parse_args() {
         requested_custom_toolchains+=("$2")
         shift
         ;;
+      --add-toolchain|--add-custom-toolchain)
+        if [ "$#" -lt 2 ]; then
+          die "missing value for $1"
+        fi
+        toolchain_selection_explicit=1
+        add_to_current=1
+        if [ "$1" = "--add-toolchain" ]; then
+          added_toolchains+=("$2")
+        else
+          added_custom_toolchains+=("$2")
+        fi
+        shift
+        ;;
       --all-validated)
         toolchain_selection_explicit=1
         install_all_validated=1
         ;;
       --codex)
-        skill_selection_explicit=1
+        agent_selection_explicit=1
         install_codex_skills=1
         ;;
       --claude)
-        skill_selection_explicit=1
+        agent_selection_explicit=1
         install_claude_skills=1
         ;;
       --pi)
-        skill_selection_explicit=1
+        agent_selection_explicit=1
         install_pi_skills=1
         ;;
       --opencode)
-        skill_selection_explicit=1
+        agent_selection_explicit=1
         install_opencode_skills=1
         ;;
       --vibe)
-        skill_selection_explicit=1
+        agent_selection_explicit=1
         install_vibe_skills=1
         ;;
+      --agy)
+        agent_selection_explicit=1
+        install_agy_skills=1
+        ;;
       --all-skills)
-        skill_selection_explicit=1
+        agent_selection_explicit=1
         install_codex_skills=1
         install_claude_skills=1
         install_pi_skills=1
         install_opencode_skills=1
         install_vibe_skills=1
-        ;;
-      --rocq-skill)
-        install_rocq_skill=1
+        install_agy_skills=1
         ;;
       --codex-mcp)
-        mcp_registration_explicit=1
+        agent_selection_explicit=1
         register_codex_mcp=1
         ;;
       --codex-home)
@@ -648,7 +778,7 @@ parse_args() {
         shift
         ;;
       --claude-mcp)
-        mcp_registration_explicit=1
+        agent_selection_explicit=1
         register_claude_mcp=1
         ;;
       --claude-mcp-config)
@@ -659,7 +789,7 @@ parse_args() {
         shift
         ;;
       --opencode-mcp)
-        mcp_registration_explicit=1
+        agent_selection_explicit=1
         register_opencode_mcp=1
         ;;
       --opencode-config-dir)
@@ -677,7 +807,7 @@ parse_args() {
         shift
         ;;
       --vibe-mcp)
-        mcp_registration_explicit=1
+        agent_selection_explicit=1
         register_vibe_mcp=1
         ;;
       --vibe-home)
@@ -687,12 +817,38 @@ parse_args() {
         set_vibe_home "$2"
         shift
         ;;
+      --agy-mcp)
+        agent_selection_explicit=1
+        register_agy_mcp=1
+        ;;
+      --agy-home)
+        if [ "$#" -lt 2 ]; then
+          die "missing value for --agy-home"
+        fi
+        set_agy_home "$2"
+        shift
+        ;;
       --all-mcp)
-        mcp_registration_explicit=1
+        agent_selection_explicit=1
         register_codex_mcp=1
         register_claude_mcp=1
         register_opencode_mcp=1
         register_vibe_mcp=1
+        register_agy_mcp=1
+        ;;
+      --mcp-toolset)
+        if [ "$#" -lt 2 ]; then
+          die "missing value for --mcp-toolset"
+        fi
+        case "$2" in
+          full|core)
+            mcp_toolset="$2"
+            ;;
+          *)
+            die "invalid value for --mcp-toolset: $2 (expected full or core)"
+            ;;
+        esac
+        shift
         ;;
       -h|--help|help)
         usage
@@ -716,8 +872,6 @@ validate_install_config() {
   require_not_root "$install_root" "install root"
   require_path_within "$versions_root" "$install_root" "versions root"
   require_path_within "$current_root" "$install_root" "current link"
-  require_path_within "$state_root" "$install_root" "state root"
-  require_path_within "$install_bundles_root" "$state_root" "install bundle root"
 }
 
 read_registry_entries() {
@@ -745,6 +899,10 @@ read_validated_toolchains() {
 
 load_validated_toolchains() {
   validated_toolchains=()
+  local registry_entries=""
+  if ! registry_entries="$(read_validated_toolchains)"; then
+    die "failed to read validated Lean toolchain registry; restore validated-lean-toolchains from the same Beam revision or fix its read permissions"
+  fi
   local toolchain=""
   while IFS= read -r toolchain; do
     [ -n "$toolchain" ] || continue
@@ -755,7 +913,7 @@ load_validated_toolchains() {
       die "duplicate validated Lean toolchain: $toolchain"
     fi
     validated_toolchains+=("$toolchain")
-  done < <(read_validated_toolchains)
+  done <<< "$registry_entries"
 }
 
 read_compatible_release_lines() {
@@ -768,6 +926,10 @@ read_compatible_release_lines() {
 
 load_compatible_release_lines() {
   compatible_release_lines=()
+  local registry_entries=""
+  if ! registry_entries="$(read_compatible_release_lines)"; then
+    die "failed to read compatible Lean release-line registry; restore compatible-lean-release-lines from the same Beam revision or fix its read permissions"
+  fi
   local release_line=""
   while IFS= read -r release_line; do
     [ -n "$release_line" ] || continue
@@ -778,7 +940,7 @@ load_compatible_release_lines() {
       die "duplicate compatible Lean release line: $release_line"
     fi
     compatible_release_lines+=("$release_line")
-  done < <(read_compatible_release_lines)
+  done <<< "$registry_entries"
 }
 
 load_toolchain_policy() {
@@ -793,6 +955,13 @@ canonical_release_line_for_toolchain() {
     return 0
   fi
   return 1
+}
+
+normalize_release_toolchain() {
+  local version="${1#leanprover/lean4:}"
+  local toolchain="leanprover/lean4:v${version#v}"
+  canonical_release_line_for_toolchain "$toolchain" > /dev/null || return 1
+  printf '%s\n' "$toolchain"
 }
 
 toolchain_is_validated() {
@@ -829,320 +998,600 @@ append_unique_custom_toolchain() {
   fi
 }
 
-validate_custom_toolchain_name() {
-  local toolchain="$1"
-  if [ -z "$toolchain" ]; then
-    die "custom Lean toolchain must not be empty"
-  fi
-  case "$toolchain" in
-    *[[:space:]]*)
-      die "custom Lean toolchain must not contain whitespace: $toolchain"
-      ;;
+valid_custom_toolchain_name() {
+  case "$1" in
+    ''|-*|.|..|*[[:space:][:cntrl:],]*|*\\*) return 1 ;;
   esac
 }
 
-prompt_toolchain_selection() {
-  local repo_toolchain="$1"
-  local validated_toolchains=()
-  local compatible_release_lines=()
-  local selected=()
-  local custom_selected=()
-  local toolchain=""
-  local custom_toolchain=""
-  local reply=""
-  local token=""
-  local index=""
-  local ordinal=1
+validate_custom_toolchain_name() {
+  [ -n "$1" ] || die "custom Lean toolchain must not be empty"
+  valid_custom_toolchain_name "$1" || die "invalid custom Lean toolchain name: $1"
+}
 
-  load_toolchain_policy
-  require_validated_toolchains_loaded
-
-  print_section "$style_blue" "Lean Toolchains"
-  printf 'Validated toolchains:\n' >&2
-  for toolchain in ${validated_toolchains[@]+"${validated_toolchains[@]}"}; do
-    if [ "$toolchain" = "$repo_toolchain" ]; then
-      printf '  %d) %s (default)\n' "$ordinal" "$toolchain" >&2
-    else
-      printf '  %d) %s\n' "$ordinal" "$toolchain" >&2
-    fi
-    ordinal=$((ordinal + 1))
-  done
-  printf 'Prebuild toolchains [Enter: %s; numbers, validated/compatible names, custom:<name>, or all]: ' "$repo_toolchain" >&2
-  IFS= read -r reply
-  reply="${reply//,/ }"
-  if [ -z "$reply" ]; then
-    requested_toolchains=("$repo_toolchain")
-    requested_custom_toolchains=()
-    install_all_validated=0
+# Inspect Elan's local SDK directories without resolving or running a toolchain.
+installed_toolchain_sdk() {
+  local encoded="${1//\//--}"
+  local sdk="${ELAN_HOME:-$HOME/.elan}/toolchains/${encoded//:/---}"
+  local suffix=""
+  if [ "${OS:-}" = "Windows_NT" ]; then
+    suffix=".exe"
+  fi
+  if [[ -f "$sdk/bin/lean$suffix" && -x "$sdk/bin/lean$suffix" &&
+        -f "$sdk/bin/lake$suffix" && -x "$sdk/bin/lake$suffix" ]]; then
+    printf '%s\n' "$sdk"
     return 0
   fi
-  for token in $reply; do
+  return 1
+}
+
+# Resolve both the Elan SDK directory and any links at its Lean executable, without running it.
+installed_compiler_path() {
+  local sdk="" path="" link="" directory="" links=0
+  sdk="$(installed_toolchain_sdk "$1")" || return 1
+  path="$sdk/bin/lean"
+  if [ "${OS:-}" = "Windows_NT" ]; then
+    path="$path.exe"
+  fi
+  while [ -L "$path" ]; do
+    [ "$links" -lt 40 ] || return 1
+    links=$((links + 1))
+    link="$(readlink "$path")" || return 1
+    case "$link" in
+      /*) path="$link" ;;
+      *) path="${path%/*}/$link" ;;
+    esac
+  done
+  [ -f "$path" ] || return 1
+  directory="$(cd -P -- "${path%/*}/" && pwd)" || return 1
+  printf '%s/%s\n' "${directory%/}" "${path##*/}"
+}
+
+list_local_release_toolchains() {
+  local elan_dir="${ELAN_HOME:-$HOME/.elan}"
+  local prefix="leanprover--lean4---v"
+  local sdk=""
+  local version=""
+  local toolchain=""
+  for sdk in "$elan_dir"/toolchains/"$prefix"*; do
+    version="${sdk##*/}"
+    toolchain="leanprover/lean4:v${version#"$prefix"}"
+    if toolchain_is_validated_or_compatible "$toolchain" &&
+        installed_toolchain_sdk "$toolchain" > /dev/null; then
+      printf '%s\n' "$toolchain"
+    fi
+  done
+}
+
+sort_release_toolchains() {
+  # Sort numeric version fields descending, with stable first and newer RCs first.
+  awk '{ version = $0; sub(/^leanprover\/lean4:v/, "", version)
+    split(version, fields, /[.-]/)
+    rc = fields[4]; sub(/^rc/, "", rc)
+    print fields[1], fields[2], fields[3], (rc == "" ? 1 : 0), rc + 0, $0 }' |
+    LC_ALL=C sort -k1,1nr -k2,2nr -k3,3nr -k4,4nr -k5,5nr -k6,6 |
+    awk '!seen[$6]++ { print $6 }'
+}
+
+prepare_local_toolchains() {
+  local toolchain=""
+  load_toolchain_policy
+  require_validated_toolchains_loaded
+  prepared_local_toolchains=()
+  while IFS= read -r toolchain; do
+    prepared_local_toolchains+=("$toolchain")
+  done < <(list_local_release_toolchains | sort_release_toolchains)
+}
+
+active_runtime_directory() (
+  if [[ ! -e "$current_root" && ! -L "$current_root" ]]; then
+    return 0
+  fi
+  validate_install_root_marker
+  local root="" runtime="" payload=""
+  root="$(cd -P "$install_root" && pwd)" || return 1
+  if [ ! -L "$current_root" ] || ! runtime="$(cd -P "$current_root" && pwd)"; then
+    die "cannot resolve the current Beam installation at $current_root"
+  fi
+  payload="${runtime##*/}"
+  if [ "${runtime%/*}" != "$root/versions" ] || ! [[ "$payload" =~ ^[0-9a-f]{64}$ ]]; then
+    die "current Beam installation must name a generation under $root/versions"
+  fi
+  validate_runtime_payload_layout "$runtime"
+  printf '%s\n' "$runtime"
+)
+
+active_manifest_identity() {
+  local runtime="$1"
+  local hasher="" hash=""
+  hasher="$(hash_tool)" || return 1
+  if [ "$hasher" = shasum ]; then
+    hash="$(shasum -a 256 < "$runtime/manifest.json")" || return 1
+  else
+    hash="$(sha256sum < "$runtime/manifest.json")" || return 1
+  fi
+  printf '%s %s\n' "${runtime##*/}" "${hash%% *}"
+}
+
+read_active_manifest_targets() {
+  local runtime="$1"
+  local manifest="$runtime/manifest.json"
+  local payload="${runtime##*/}"
+  local toolchain="" sdk="" targets=""
+  if [ -x "$construction_tool" ] &&
+      targets="$("$construction_tool" generation-targets "$manifest" "$payload" 2>/dev/null)"; then
+    printf '%s\n' "$targets"
+    return 0
+  fi
+  for toolchain in ${prepared_local_toolchains[@]+"${prepared_local_toolchains[@]}"}; do
+    if sdk="$(installed_toolchain_sdk "$toolchain")"; then
+      break
+    fi
+  done
+  if [ -z "$sdk" ]; then
+    printf 'Reading the active Beam manifest requires a local compatible Lean SDK or a built installer.\n' >&2
+    return 1
+  fi
+  # Interpret the same typed decoder and checksum code on a cold checkout.
+  {
+    cat "$repo_root/Beam/Installation/Components.lean"
+    sed '/^import Beam\./d' "$repo_root/Beam/Installation/Manifest.lean" \
+      "$repo_root/Beam/Install/Checksum.lean" "$repo_root/Beam/Install/Generation.lean"
+    cat <<'LEAN'
+def main (args : List String) : IO Unit := do
+  let [path, payload] := args | throw <| IO.userError "expected manifest path and generation"
+  Beam.Install.Generation.printTargets path payload
+LEAN
+  } | env -u LEAN_SYSROOT -u LEAN_PATH -u LEAN_SRC_PATH "$sdk/bin/lean" --run /dev/stdin "$manifest" "$payload"
+}
+
+active_install_snapshot() {
+  local runtime="" identity="" names=""
+  runtime="$(active_runtime_directory)" || return 1
+  [ -n "$runtime" ] || return 0
+  identity="$(active_manifest_identity "$runtime")" || return 1
+  names="$(read_active_manifest_targets "$runtime")" || return 1
+  if [ "$identity" != "$(active_manifest_identity "$runtime")" ] ||
+      [ "$runtime" != "$(active_runtime_directory)" ]; then
+    printf 'The active Beam installation changed while reading its manifest. Retry.\n' >&2
+    return 1
+  fi
+  printf '%s\n%s\n' "$identity" "$names"
+}
+
+prepare_active_installation() {
+  local snapshot="" name=""
+  prepared_active_toolchains=()
+  prepared_active_identity=""
+  track_active_installation=0
+  if [ "$add_to_current" -eq 0 ] && [ "$toolchain_selection_explicit" -eq 1 ]; then
+    return 0
+  fi
+  if ! snapshot="$(active_install_snapshot)"; then
+    if [ "$add_to_current" -eq 1 ]; then
+      die "cannot add toolchains without a valid current Beam installation record"
+    fi
+    printf 'Could not read the current Beam targets. Review the complete replacement list.\n' >&2
+    return 0
+  fi
+  track_active_installation=1
+  [ -n "$snapshot" ] || return 0
+  {
+    IFS= read -r prepared_active_identity
+    while IFS= read -r name; do
+      prepared_active_toolchains+=("$name")
+    done
+  } <<< "$snapshot"
+}
+
+verify_active_installation() {
+  [ "$track_active_installation" -eq 1 ] || return 0
+  local runtime="" identity=""
+  runtime="$(active_runtime_directory)" || die "the active Beam installation changed; retry the installer"
+  if [ -n "$runtime" ]; then
+    identity="$(active_manifest_identity "$runtime")" || die "cannot recheck the active Beam manifest"
+  fi
+  if [ "$identity" != "$prepared_active_identity" ]; then
+    die "the active Beam installation changed after toolchain selection; retry the installer"
+  fi
+}
+
+retained_generation_directory() {
+  if [ "$add_to_current" -eq 1 ] && [ -n "$prepared_active_identity" ]; then
+    printf '%s/%s\n' "$versions_root" "${prepared_active_identity%% *}"
+  fi
+}
+
+toolchain_can_be_retained() {
+  if canonical_release_line_for_toolchain "$1" > /dev/null && ! toolchain_is_validated_or_compatible "$1"; then
+    return 1
+  fi
+  installed_toolchain_sdk "$1" > /dev/null
+}
+
+parse_toolchain_choices() {
+  local choices=()
+  local toolchain=""
+  local custom_toolchain=""
+  local token=""
+  local index=""
+  selected=()
+  custom_selected=()
+  IFS=$' \t' read -r -a choices <<< "${1//,/ }"
+  if [ -z "${choices[*]-}" ]; then
+    return 0
+  fi
+  for token in ${choices[@]+"${choices[@]}"}; do
     case "$(normalize_choice "$token")" in
       all)
-        install_all_validated=1
+        for toolchain in ${default_toolchains[@]+"${default_toolchains[@]}"}; do
+          append_toolchain_by_policy "$toolchain"
+        done
         ;;
       custom:*)
         custom_toolchain="${token#*:}"
-        validate_custom_toolchain_name "$custom_toolchain"
+        if ! valid_custom_toolchain_name "$custom_toolchain"; then
+          printf 'Invalid custom Lean toolchain: %s. Enter custom:<name> for a linked SDK.\n' "$token" >&2
+          return 1
+        fi
         append_unique_custom_toolchain "$custom_toolchain"
         ;;
       *[!0-9]*)
-        if ! toolchain_is_validated_or_compatible "$token"; then
-          die "unsupported Lean toolchain selected for install: $token; use a canonical RC/patch from a compatible release line or custom:$token for an explicit local toolchain"
+        if ! toolchain="$(normalize_release_toolchain "$token")" ||
+            ! toolchain_is_validated_or_compatible "$toolchain"; then
+          printf 'Unsupported Lean version: %s. Enter a listed number or an exact supported version.\n' "$token" >&2
+          return 1
         fi
-        append_unique_selected_toolchain "$token"
+        append_unique_selected_toolchain "$toolchain"
         ;;
       *)
-        if [ "$token" -lt 1 ] || [ "$token" -gt "${#validated_toolchains[@]}" ]; then
-          die "toolchain selection out of range: $token"
+        if ! [[ "$token" =~ ^[1-9][0-9]{0,8}$ ]] || [ "$token" -gt "${#menu_toolchains[@]}" ]; then
+          printf 'No Lean version numbered %s.\n' "$token" >&2
+          return 1
         fi
         index=$((token - 1))
-        toolchain="${validated_toolchains[$index]}"
-        append_unique_selected_toolchain "$toolchain"
+        append_toolchain_by_policy "${menu_toolchains[$index]}"
         ;;
     esac
   done
-  if [ "$install_all_validated" -eq 1 ]; then
-    requested_toolchains=()
-  elif [ "${#selected[@]}" -gt 0 ]; then
-    requested_toolchains=(${selected[@]+"${selected[@]}"})
-  elif [ "${#custom_selected[@]}" -eq 0 ]; then
-    die "no Lean toolchains selected"
+}
+
+append_toolchain_by_policy() {
+  if toolchain_is_validated_or_compatible "$1"; then
+    append_unique_selected_toolchain "$1"
   else
-    requested_toolchains=()
+    append_unique_custom_toolchain "$1"
   fi
+}
+
+list_suggested_toolchains() {
+  local toolchain="" compiler="" index=0 count=0
+  local candidates=(${prepared_local_toolchains[@]+"${prepared_local_toolchains[@]}"}) names=() compilers=()
+  for toolchain in ${prepared_active_toolchains[@]+"${prepared_active_toolchains[@]}"}; do
+    if ! toolchain_is_validated_or_compatible "$toolchain" && toolchain_can_be_retained "$toolchain"; then
+      candidates+=("$toolchain")
+    fi
+  done
+  for toolchain in ${candidates[@]+"${candidates[@]}"}; do
+    compiler="$(installed_compiler_path "$toolchain")" || continue
+    for ((index = 0; index < count; index++)); do
+      [ "${compilers[$index]}" != "$compiler" ] || break
+    done
+    if [ "$index" -eq "$count" ] ||
+        array_contains "$toolchain" ${prepared_active_toolchains[@]+"${prepared_active_toolchains[@]}"}; then
+      names[index]="$toolchain"
+      compilers[index]="$compiler"
+    fi
+    if [ "$index" -eq "$count" ]; then
+      count=$((count + 1))
+    fi
+  done
+  for toolchain in ${names[@]+"${names[@]}"}; do
+    printf '%s\n' "$toolchain"
+  done
+}
+
+prompt_toolchain_selection() {
+  local selected=()
+  local custom_selected=()
+  local default_toolchains=()
+  local menu_toolchains=()
+  local toolchain=""
+  local label=""
+  local reply=""
+
+  while IFS= read -r toolchain; do
+    default_toolchains+=("$toolchain")
+  done < <(list_suggested_toolchains)
+  if [ -z "${default_toolchains[*]-}" ]; then
+    default_toolchains=("$prepared_repo_toolchain")
+  fi
+  print_section "$style_blue" "Build and Install Beam"
+  printf 'Suggested Lean versions\n' >&2
+  while IFS= read -r toolchain; do
+    if installed_toolchain_sdk "$toolchain" > /dev/null; then
+      array_contains "$toolchain" ${default_toolchains[@]+"${default_toolchains[@]}"} || continue
+      label="installed"
+    elif toolchain_is_validated_or_compatible "$toolchain"; then
+      label="not installed - Elan will download"
+    else
+      label="not installed - link the SDK first"
+    fi
+    if array_contains "$toolchain" ${prepared_active_toolchains[@]+"${prepared_active_toolchains[@]}"}; then
+      label="$label, active in Beam"
+    fi
+    menu_toolchains+=("$toolchain")
+    printf '  %2d  %s (%s)\n' "${#menu_toolchains[@]}" "${toolchain#leanprover/lean4:v}" "$label" >&2
+  done < <(
+    {
+      printf '%s\n' ${validated_toolchains[@]+"${validated_toolchains[@]}"} ${prepared_local_toolchains[@]+"${prepared_local_toolchains[@]}"}
+      for toolchain in ${prepared_active_toolchains[@]+"${prepared_active_toolchains[@]}"}; do
+        if toolchain_is_validated_or_compatible "$toolchain"; then
+          printf '%s\n' "$toolchain"
+        fi
+      done
+    } | sort_release_toolchains
+    for toolchain in ${prepared_active_toolchains[@]+"${prepared_active_toolchains[@]}"}; do
+      if ! canonical_release_line_for_toolchain "$toolchain" > /dev/null; then
+        printf '%s\n' "$toolchain"
+      fi
+    done
+  )
+  printf '\nFor a different set, enter numbers or exact versions (e.g. 2, 4.34.0).\n' >&2
+  printf 'Use custom:<name> to select a linked toolchain.\n' >&2
+  while true; do
+    if [ -n "${prepared_local_toolchains[*]-}" ] ||
+        installed_toolchain_sdk "${default_toolchains[0]}" > /dev/null; then
+      printf 'Build Beam for [Enter: installed versions]: ' >&2
+    else
+      printf 'Build Beam for [Enter: %s, download via Elan]: ' "${prepared_repo_toolchain#leanprover/lean4:v}" >&2
+    fi
+    IFS= read -r reply || die "no Lean toolchain selection received"
+    if parse_toolchain_choices "$reply"; then
+      break
+    fi
+  done
+  requested_toolchains=(${selected[@]+"${selected[@]}"})
   requested_custom_toolchains=(${custom_selected[@]+"${custom_selected[@]}"})
 }
 
-prompt_skill_selection() {
+agent_menu_label() {
+  local label="$1"
+  local client_home="$2"
+  local executable="$3"
+  local requires_cli="${4:-0}"
+  local has_cli=0
+  if command -v "$executable" >/dev/null 2>&1; then
+    has_cli=1
+  fi
+  if [ -d "$client_home" ] || [ "$has_cli" -eq 1 ]; then
+    label="$label (detected)"
+    if [ "$requires_cli" -eq 1 ] && [ "$has_cli" -eq 0 ]; then
+      label="$label ($executable CLI not on PATH)"
+    fi
+  fi
+  printf '%s\n' "$label"
+}
+
+prompt_agent_selection() {
   local selection=""
   local target=""
   selection="$(prompt_agent_target_multi_choice \
-    "Agent Skills" \
-    "Lean agent skill targets to install:" \
-    "Install Lean skill" \
-    "skill" \
-    "codex|Codex ($codex_skills_home)|c" \
-    "claude|Claude Code ($claude_skills_home)|claude-code" \
-    "pi|Pi Agent ($pi_skills_home)|p pi-agent" \
-    "vibe|Mistral Vibe ($vibe_skills_home)|v mistral mistral-vibe" \
-    "opencode|OpenCode ($opencode_skills_home)|o open-code")"
-  install_codex_skills=0
-  install_claude_skills=0
-  install_pi_skills=0
-  install_opencode_skills=0
-  install_vibe_skills=0
+    "codex|$(agent_menu_label "Codex" "$codex_home" codex 1)|c" \
+    "claude|$(agent_menu_label "Claude Code" "$claude_home" claude 1)|claude-code" \
+    "pi|$(agent_menu_label "Pi Agent" "$pi_home" pi) (skill only)|p pi-agent" \
+    "opencode|$(agent_menu_label "OpenCode" "$opencode_config_dir" opencode) (manual MCP)|o open-code" \
+    "vibe|$(agent_menu_label "Mistral Vibe" "$vibe_home" vibe) (manual MCP)|v mistral mistral-vibe" \
+    "agy|$(agent_menu_label "Antigravity" "$agy_config_dir" agy)|antigravity")"
   for target in $selection; do
     case "$target" in
-      none)
-        ;;
       codex)
         install_codex_skills=1
+        register_codex_mcp=1
         ;;
       claude)
         install_claude_skills=1
+        register_claude_mcp=1
         ;;
       pi)
         install_pi_skills=1
         ;;
       opencode)
         install_opencode_skills=1
+        register_opencode_mcp=1
         ;;
       vibe)
         install_vibe_skills=1
+        register_vibe_mcp=1
+        ;;
+      agy)
+        install_agy_skills=1
+        register_agy_mcp=1
         ;;
     esac
   done
 }
 
-validate_skill_selection() {
-  if [ "$install_rocq_skill" -eq 1 ] \
-    && [ "$install_codex_skills" -eq 0 ] \
-    && [ "$install_claude_skills" -eq 0 ] \
-    && [ "$install_pi_skills" -eq 0 ] \
-    && [ "$install_opencode_skills" -eq 0 ] \
-    && [ "$install_vibe_skills" -eq 0 ]; then
-    die "--rocq-skill requires --codex, --claude, --pi, --opencode, --vibe, --all-skills, or an interactive skill target"
-  fi
-}
-
 maybe_prompt_interactive_choices() {
-  local repo_toolchain="$1"
   if [ "$dont_ask" -eq 1 ] || [ ! -t 0 ]; then
     return 0
   fi
   if [ "$toolchain_selection_explicit" -eq 0 ]; then
-    prompt_toolchain_selection "$repo_toolchain"
+    prompt_toolchain_selection
   fi
-  if [ "$skill_selection_explicit" -eq 0 ]; then
-    prompt_skill_selection
-  fi
-  if [ "$mcp_registration_explicit" -eq 0 ]; then
-    prompt_mcp_registration_selection
+  if [ "$agent_selection_explicit" -eq 0 ]; then
+    prompt_agent_selection
   fi
 }
 
 resolve_prepared_toolchain_selection() {
-  local repo_toolchain="$1"
-  local validated_toolchains=()
-  local compatible_release_lines=()
   local selected=()
   local custom_selected=()
-  local toolchain=""
+  local download_candidates=()
+  local toolchain="" input=""
+  local exact_inputs=()
+  local custom_inputs=()
 
-  if [ "$install_all_validated" -eq 1 ] && [ "${#requested_toolchains[@]}" -gt 0 ]; then
-    die "cannot combine --all-validated with --toolchain"
-  fi
-
-  load_toolchain_policy
-  require_validated_toolchains_loaded
-
-  if [ "$install_all_validated" -eq 1 ]; then
-    selected=(${validated_toolchains[@]+"${validated_toolchains[@]}"})
-  elif [ "${#requested_toolchains[@]}" -gt 0 ]; then
-    for toolchain in ${requested_toolchains[@]+"${requested_toolchains[@]}"}; do
-      if ! toolchain_is_validated_or_compatible "$toolchain"; then
-        die "unsupported Lean toolchain requested for install: $toolchain"
+  if [ "$add_to_current" -eq 1 ]; then
+    for toolchain in ${prepared_active_toolchains[@]+"${prepared_active_toolchains[@]}"}; do
+      if ! toolchain_can_be_retained "$toolchain"; then
+        die "cannot keep active Lean target $toolchain; restore its supported SDK or choose a complete replacement set with --toolchain"
       fi
-      append_unique_selected_toolchain "$toolchain"
+      append_toolchain_by_policy "$toolchain"
     done
-  elif [ "${#requested_custom_toolchains[@]}" -gt 0 ]; then
-    for toolchain in ${requested_custom_toolchains[@]+"${requested_custom_toolchains[@]}"}; do
-      if toolchain_is_validated_or_compatible "$toolchain"; then
-        append_unique_selected_toolchain "$toolchain"
-      fi
-    done
+    exact_inputs=(${added_toolchains[@]+"${added_toolchains[@]}"})
+    custom_inputs=(${added_custom_toolchains[@]+"${added_custom_toolchains[@]}"})
+  elif [ "$install_all_validated" -eq 1 ]; then
+    exact_inputs=(${validated_toolchains[@]+"${validated_toolchains[@]}"})
+    custom_inputs=(${requested_custom_toolchains[@]+"${requested_custom_toolchains[@]}"})
+  elif [ "${#requested_toolchains[@]}" -gt 0 ] || [ "${#requested_custom_toolchains[@]}" -gt 0 ]; then
+    exact_inputs=(${requested_toolchains[@]+"${requested_toolchains[@]}"})
+    custom_inputs=(${requested_custom_toolchains[@]+"${requested_custom_toolchains[@]}"})
   else
-    if ! array_contains "$repo_toolchain" ${validated_toolchains[@]+"${validated_toolchains[@]}"}; then
-      die "pinned Lean toolchain is not in validated-lean-toolchains: $repo_toolchain"
+    while IFS= read -r toolchain; do
+      append_toolchain_by_policy "$toolchain"
+    done < <(list_suggested_toolchains)
+    if [ -z "${selected[*]-}" ] && [ -z "${custom_selected[*]-}" ]; then
+      exact_inputs=("$prepared_repo_toolchain")
     fi
-    selected=("$repo_toolchain")
   fi
 
-  for toolchain in ${requested_custom_toolchains[@]+"${requested_custom_toolchains[@]}"}; do
+  for input in ${exact_inputs[@]+"${exact_inputs[@]}"}; do
+    if ! toolchain="$(normalize_release_toolchain "$input")" ||
+        ! toolchain_is_validated_or_compatible "$toolchain"; then
+      die "unsupported Lean toolchain requested for install: $input"
+    fi
+    append_unique_selected_toolchain "$toolchain"
+    if ! array_contains "$toolchain" ${prepared_active_toolchains[@]+"${prepared_active_toolchains[@]}"} ||
+        [ "$add_to_current" -eq 0 ]; then
+      download_candidates+=("$toolchain")
+    fi
+  done
+  for toolchain in ${custom_inputs[@]+"${custom_inputs[@]}"}; do
     validate_custom_toolchain_name "$toolchain"
-    if toolchain_is_validated_or_compatible "$toolchain"; then
-      continue
+    if [ "$add_to_current" -eq 1 ] && ! installed_toolchain_sdk "$toolchain" > /dev/null; then
+      die "cannot add custom Lean target $toolchain; link or install it locally first"
     fi
-    append_unique_custom_toolchain "$toolchain"
+    append_toolchain_by_policy "$toolchain"
   done
 
-  if [ "${#selected[@]}" -eq 0 ] && [ "${#custom_selected[@]}" -eq 0 ]; then
-    die "no Lean toolchains selected"
-  fi
-
-  prepared_selected_toolchains=()
-  for toolchain in ${selected[@]+"${selected[@]}"}; do
-    prepared_selected_toolchains+=("$toolchain")
-  done
-  for toolchain in ${custom_selected[@]+"${custom_selected[@]}"}; do
-    if [ "${#prepared_selected_toolchains[@]}" -eq 0 ] \
-      || ! array_contains "$toolchain" ${prepared_selected_toolchains[@]+"${prepared_selected_toolchains[@]}"}; then
-      prepared_selected_toolchains+=("$toolchain")
-    fi
-  done
+  prepared_selected_toolchains=(${selected[@]+"${selected[@]}"} ${custom_selected[@]+"${custom_selected[@]}"})
   prepared_custom_toolchains=(${custom_selected[@]+"${custom_selected[@]}"})
-  prepared_release_line_toolchains=()
-  for toolchain in ${prepared_selected_toolchains[@]+"${prepared_selected_toolchains[@]}"}; do
-    if ! array_contains "$toolchain" ${prepared_custom_toolchains[@]+"${prepared_custom_toolchains[@]}"} \
-      && ! toolchain_is_validated "$toolchain" \
-      && toolchain_is_release_line_compatible "$toolchain"; then
-      prepared_release_line_toolchains+=("$toolchain")
+  prepared_download_toolchains=()
+  for toolchain in ${download_candidates[@]+"${download_candidates[@]}"}; do
+    if ! installed_toolchain_sdk "$toolchain" > /dev/null &&
+        ! array_contains "$toolchain" ${prepared_download_toolchains[@]+"${prepared_download_toolchains[@]}"}; then
+      prepared_download_toolchains+=("$toolchain")
     fi
   done
 }
 
+validate_toolchain_flags() {
+  if [ "$add_to_current" -eq 1 ] &&
+      { [ "$install_all_validated" -eq 1 ] ||
+        [ "${#requested_toolchains[@]}" -gt 0 ] ||
+        [ "${#requested_custom_toolchains[@]}" -gt 0 ]; }; then
+    die "cannot combine --add-toolchain or --add-custom-toolchain with replacement toolchain flags"
+  fi
+  if [ "$install_all_validated" -eq 1 ] && [ "${#requested_toolchains[@]}" -gt 0 ]; then
+    die "cannot combine --all-validated with --toolchain"
+  fi
+}
+
+prepare_frontend_toolchain() {
+  local toolchain=""
+  prepared_frontend_toolchain="$prepared_repo_toolchain"
+  if prepared_frontend_sdk="$(installed_toolchain_sdk "$prepared_frontend_toolchain")"; then
+    return 0
+  fi
+  for toolchain in ${prepared_local_toolchains[@]+"${prepared_local_toolchains[@]}"}; do
+    if prepared_frontend_sdk="$(installed_toolchain_sdk "$toolchain")"; then
+      prepared_frontend_toolchain="$toolchain"
+      return 0
+    fi
+  done
+  if [ -n "${prepared_local_toolchains[*]-}" ]; then
+    die "the local Lean SDK is no longer available; restore it and retry"
+  fi
+  if [ -n "${prepared_download_toolchains[*]-}" ]; then
+    prepared_frontend_toolchain="${prepared_download_toolchains[0]}"
+  elif [ "$add_to_current" -eq 1 ]; then
+    die "adding toolchains requires an installed compatible Lean SDK to build the Beam commands"
+  fi
+}
+
 runtime_artifacts_ready() {
   [ -x "$beam_cli" ] \
+    && [ -x "$construction_tool" ] \
     && [ -x "$repo_root/.lake/build/bin/beam-daemon" ] \
     && [ -x "$repo_root/.lake/build/bin/lean-beam-mcp" ] \
     && [ -f "$repo_root/.lake/build/lib/$beam_lsp_plugin_shared_lib" ]
 }
 
 print_install_plan() {
-  local toolchain=""
-  local display_toolchain=""
   print_section "$style_blue" "Install Plan"
   print_field "runtime" "$install_root"
   print_field "commands" "$bin_home/{lean-beam,lean-beam-search,lean-beam-mcp}"
-  print_field "bundles" "$install_bundles_root"
-  if [ "${#prepared_selected_toolchains[@]}" -gt 0 ]; then
-    local first_toolchain=1
-    for toolchain in ${prepared_selected_toolchains[@]+"${prepared_selected_toolchains[@]}"}; do
-      display_toolchain="$(display_prepared_toolchain "$toolchain")"
-      if [ "$first_toolchain" -eq 1 ]; then
-        print_field "toolchains" "$display_toolchain"
-        first_toolchain=0
-      else
-        print_field "" "$display_toolchain"
-      fi
-    done
-  fi
-  if [ "$install_codex_skills" -eq 0 ] && [ "$install_claude_skills" -eq 0 ] \
-    && [ "$install_pi_skills" -eq 0 ] && [ "$install_opencode_skills" -eq 0 ] \
-    && [ "$install_vibe_skills" -eq 0 ]; then
-    print_field "skills" "none"
+  print_toolchain_list "build Beam for" ${prepared_selected_toolchains[@]+"${prepared_selected_toolchains[@]}"}
+  if [ "$add_to_current" -eq 1 ]; then
+    print_field "target set" "keep active targets and add the requested toolchains"
   else
-    if [ "$install_codex_skills" -eq 1 ]; then
-      print_field "Codex skills" "$(skill_install_path_summary "$codex_skills_home")"
-    fi
-    if [ "$install_claude_skills" -eq 1 ]; then
-      print_field "Claude skills" "$(skill_install_path_summary "$claude_skills_home")"
-    fi
-    if [ "$install_pi_skills" -eq 1 ]; then
-      print_field "Pi Agent skills" "$(skill_install_path_summary "$pi_skills_home")"
-    fi
-    if [ "$install_opencode_skills" -eq 1 ]; then
-      print_field "OpenCode skills" "$(skill_install_path_summary "$opencode_skills_home")"
-    fi
-    if [ "$install_vibe_skills" -eq 1 ]; then
-      print_field "Mistral Vibe skills" "$(skill_install_path_summary "$vibe_skills_home")"
-    fi
+    print_field "target set" "these toolchains replace the previous selection"
   fi
-  if [ "$register_codex_mcp" -eq 0 ] && [ "$register_claude_mcp" -eq 0 ] \
-    && [ "$register_opencode_mcp" -eq 0 ] && [ "$register_vibe_mcp" -eq 0 ]; then
-    print_field "MCP setup" "none"
-  else
-    if [ "$register_codex_mcp" -eq 1 ]; then
-      print_field "Codex MCP" "lean-beam -> $bin_home/lean-beam-mcp"
-    fi
-    if [ "$register_claude_mcp" -eq 1 ]; then
-      print_field "Claude MCP" "lean-beam -> $bin_home/lean-beam-mcp"
-    fi
-    if [ "$register_opencode_mcp" -eq 1 ]; then
-      print_field "OpenCode MCP" "manual: opencode mcp add"
-    fi
-    if [ "$register_vibe_mcp" -eq 1 ]; then
-      print_field "Mistral Vibe MCP" "lean-beam -> $bin_home/lean-beam-mcp"
-    fi
+  if [ -n "${prepared_download_toolchains[*]-}" ]; then
+    print_toolchain_list "Elan will download" ${prepared_download_toolchains[@]+"${prepared_download_toolchains[@]}"}
+  fi
+  if [ -z "$prepared_frontend_sdk" ] &&
+      ! array_contains "$prepared_frontend_toolchain" ${prepared_download_toolchains[@]+"${prepared_download_toolchains[@]}"}; then
+    print_field "Elan will download" "$prepared_frontend_toolchain (to build the Beam commands)"
   fi
   print_field "source build" "$repo_root/.lake"
-  if [ "$dont_ask" -eq 0 ]; then
-    print_field "approval" "one grouped write-permission prompt"
-  else
-    print_field "approval" "--dont-ask supplied; safety checks still apply"
+  if [ "$install_codex_skills" -eq 1 ]; then
+    print_field "Codex skills" "$codex_skills_home/lean-beam"
   fi
-}
-
-hash_runtime_payload() {
-  local root="$1"
-  local tool
-  tool="$(hash_tool)"
-  if [ "$tool" = "sha256sum" ]; then
-    (
-      cd "$root"
-      find . -type f ! -path './manifest.json' -print | LC_ALL=C sort | while IFS= read -r rel; do
-        sha256sum "$rel"
-      done | sha256sum | awk '{print $1}'
-    )
-  else
-    (
-      cd "$root"
-      find . -type f ! -path './manifest.json' -print | LC_ALL=C sort | while IFS= read -r rel; do
-        shasum -a 256 "$rel"
-      done | shasum -a 256 | awk '{print $1}'
-    )
+  if [ "$install_claude_skills" -eq 1 ]; then
+    print_field "Claude Code skills" "$claude_skills_home/lean-beam"
   fi
+  if [ "$install_pi_skills" -eq 1 ]; then
+    print_field "Pi Agent skills" "$pi_skills_home/lean-beam"
+  fi
+  if [ "$install_opencode_skills" -eq 1 ]; then
+    print_field "OpenCode skills" "$opencode_skills_home/lean-beam"
+  fi
+  if [ "$install_vibe_skills" -eq 1 ]; then
+    print_field "Mistral Vibe skills" "$vibe_skills_home/lean-beam"
+  fi
+  if [ "$install_agy_skills" -eq 1 ]; then
+    print_field "Antigravity skills" "$agy_skills_home/lean-beam"
+  fi
+  if [ "$register_codex_mcp" -eq 1 ]; then
+    print_field "Codex MCP" "$codex_mcp_config"
+  fi
+  if [ "$register_claude_mcp" -eq 1 ]; then
+    print_field "Claude Code MCP" "$claude_mcp_user_config"
+    print_field "Claude Code backups" "$claude_mcp_backup_home"
+  fi
+  if [ "$register_opencode_mcp" -eq 1 ]; then
+    print_field "OpenCode MCP" "manual setup after install (opencode mcp add)"
+  fi
+  if [ "$register_vibe_mcp" -eq 1 ]; then
+    print_field "Mistral Vibe MCP" "manual setup after install ($vibe_mcp_config)"
+  fi
+  if [ "$register_agy_mcp" -eq 1 ]; then
+    if [ "$dont_ask" -eq 0 ]; then
+      print_field "Antigravity MCP" "$agy_physical_config (separate preview and approval)"
+    else
+      print_field "Antigravity MCP" "$agy_physical_config"
+    fi
+  fi
+  if [ "$mcp_toolset" = core ] && {
+    [ "$register_codex_mcp" -eq 1 ] || [ "$register_claude_mcp" -eq 1 ] ||
+    [ "$register_opencode_mcp" -eq 1 ] || [ "$register_vibe_mcp" -eq 1 ] ||
+    [ "$register_agy_mcp" -eq 1 ]
+  }; then
+    print_field "MCP toolset" "$mcp_toolset"
+  fi
+  print_field "write scope" "creates missing parent directories and temporary staging or backup entries beside the listed targets"
 }
 
 validate_runtime_payload_layout() {
@@ -1155,11 +1604,6 @@ validate_runtime_payload_layout() {
     IFS='|' read -r _ category _ dest_rel <<< "$entry"
     path="$root/$dest_rel"
     case "$category" in
-      sourceDirs)
-        if [ -L "$path" ] || [ ! -d "$path" ]; then
-          die "installed runtime is missing required source directory: $path"
-        fi
-        ;;
       rootFiles|runtimePaths|wrapperPaths)
         if [ -L "$path" ] || [ ! -f "$path" ]; then
           die "installed runtime is missing required regular file: $path"
@@ -1170,7 +1614,7 @@ validate_runtime_payload_layout() {
         ;;
     esac
     case "$dest_rel" in
-      libexec/beam-cli|libexec/beam-daemon|libexec/lean-beam-mcp|bin/lean-beam|bin/lean-beam-search|bin/lean-beam-mcp)
+      libexec/beam-cli|libexec/lean-beam-mcp|bin/lean-beam|bin/lean-beam-search|bin/lean-beam-mcp)
         if [ ! -x "$path" ]; then
           die "installed runtime has a non-executable command: $path"
         fi
@@ -1185,22 +1629,33 @@ validate_runtime_payload_layout() {
 validate_runtime_version_for_reuse() {
   local version_root="$1"
   local expected_payload_id="$2"
-  local actual_payload_id=""
   require_path_within "$version_root" "$versions_root" "installed runtime version"
-  "$beam_cli" install-runtime-validate "$version_root"
   validate_runtime_payload_layout "$version_root"
-  actual_payload_id="$(hash_runtime_payload "$version_root")"
-  if [ "$actual_payload_id" != "$expected_payload_id" ]; then
-    die "refusing to reuse installed Beam runtime whose contents do not match its payload hash: $version_root; stop active Beam clients, move this exact runtime aside for inspection, and rerun the installer"
+  "$construction_tool" verify-installed "$version_root"
+  if [ "$(basename "$version_root")" != "$expected_payload_id" ]; then
+    die "installed runtime directory does not match its generation"
   fi
 }
 
 ensure_runtime_artifacts() {
+  local retained_generation=""
   confirm_path_edit "build Beam runtime artifacts in the source checkout" "$repo_root/.lake/build"
+  prepared_frontend_prefix="$prepared_frontend_sdk"
+  if [ -z "$prepared_frontend_prefix" ]; then
+    retained_generation="$(retained_generation_directory)"
+    if [ -n "$retained_generation" ]; then
+      "$construction_tool" verify-retained-generation "$retained_generation" || return 1
+    fi
+    prepared_frontend_prefix="$(env -u LEAN_SYSROOT elan run --install "$prepared_frontend_toolchain" lean --print-prefix)"
+  fi
+  prepared_frontend_prefix="$(cd -P "$prepared_frontend_prefix" && pwd)"
   echo "building beam runtime artifacts" >&2
   (
     cd "$repo_root"
-    lake build Beam.LSP:shared beam-cli beam-daemon lean-beam-mcp
+    env -u LAKE_HOME -u LEAN_PATH -u LEAN_SRC_PATH -u LEAN_CC -u LEAN_AR -u LEAN_ABORT_ON_PANIC \
+      LEAN="$prepared_frontend_prefix/bin/lean" LEAN_SYSROOT="$prepared_frontend_prefix" \
+      "$prepared_frontend_prefix/bin/lake" build \
+      Beam.LSP:shared beam-cli beam-daemon lean-beam-mcp beam-install-runtime
   )
   if ! runtime_artifacts_ready; then
     die "Beam runtime build completed but required artifacts are missing"
@@ -1261,52 +1716,6 @@ stage_runtime_tree() {
   done
 }
 
-write_install_manifest() {
-  local dest="$1"
-  local payload_id="$2"
-  local source_commit="$3"
-  local source_commit_arg="-"
-  shift 3
-  if [ -n "$source_commit" ]; then
-    source_commit_arg="$source_commit"
-  fi
-  "$beam_cli" install-manifest "$payload_id" "$source_commit_arg" "$@" >"$dest"
-}
-
-refresh_reused_install_manifest() {
-  local staging_root="$1"
-  local version_root="$2"
-  local source_commit="$3"
-  local staged_manifest="$staging_root/manifest.json"
-  local installed_manifest="$version_root/manifest.json"
-  local source_commit_arg="-"
-  require_owned_staging_dir "$staging_root"
-  require_path_within "$version_root" "$versions_root" "installed runtime version"
-  if [ -L "$staged_manifest" ] || [ ! -f "$staged_manifest" ]; then
-    die "staged runtime manifest must be a regular non-symlinked file: $staged_manifest"
-  fi
-  if [ -L "$installed_manifest" ] || [ ! -f "$installed_manifest" ]; then
-    die "installed runtime manifest must be a regular non-symlinked file: $installed_manifest"
-  fi
-  if [ -n "$source_commit" ]; then
-    source_commit_arg="$source_commit"
-  fi
-  "$beam_cli" install-manifest-with-source-commit \
-    "$installed_manifest" "$source_commit_arg" >"$staged_manifest"
-  confirm_path_edit "refresh reused runtime provenance" "$installed_manifest"
-  mv "$staged_manifest" "$installed_manifest"
-}
-
-prebuild_bundle() {
-  local runtime_home="$1"
-  local toolchain="$2"
-  local bundle_home="$3"
-  ensure_dir_for_install "$bundle_home" "install bundle cache"
-  confirm_path_edit "prebuild Beam bundle" "$bundle_home" "$toolchain"
-  BEAM_HOME="$runtime_home" BEAM_INSTALL_BUNDLE_DIR="$bundle_home" \
-    "$runtime_home/libexec/beam-cli" bundle-install "$toolchain"
-}
-
 ensure_skill_target_replaceable() {
   local target="$1"
   local label="$2"
@@ -1325,56 +1734,106 @@ ensure_skill_target_replaceable() {
   fi
 }
 
+clear_active_skill_state() {
+  active_skill_staging_dir=""
+  active_skill_parent=""
+  active_skill_staged=""
+  active_skill_previous=""
+  active_skill_label=""
+  active_skill_target=""
+}
+
+# Restore a moved previous skill directory on failure and remove the staging directory.
+# Track active swap state in top-level globals so cleanup_install can also recover on SIGINT/SIGTERM
+# without relying on Bash 3.2 subshell-local EXIT traps.
+abort_skill_install() {
+  local parent="$1"
+  local staging_dir="$2"
+  local staged_skill="$3"
+  local previous_skill="$4"
+  local label="$5"
+  local target_dir="$6"
+  local message="$7"
+  if [ -d "$previous_skill" ]; then
+    if ! mv -n "$previous_skill" "$parent/" || [ -d "$previous_skill" ]; then
+      clear_active_skill_state
+      rm -rf -- "$staged_skill"
+      die "could not restore $label skill at $target_dir; previous skill retained at $previous_skill"
+    fi
+  fi
+  rm -rf -- "$staging_dir"
+  clear_active_skill_state
+  die "$message"
+}
+
 install_one_skill() {
   local source_dir="$1"
   local target_dir="$2"
   local label="$3"
-  local parent=""
-  local staging_dir=""
+  local parent="" staging_dir="" staged_skill="" previous_skill=""
   require_path_within "$source_dir" "$repo_root" "$label skill source"
   require_absolute_path "$target_dir" "$label skill target"
   parent="$(dirname "$target_dir")"
-  ensure_dir_for_install "$parent" "$label skill parent"
+  ensure_dir_for_install "$parent" "$label skill parent" || return
   ensure_skill_target_replaceable "$target_dir" "$label"
-  confirm_path_edit "install $label skill" "$target_dir"
-  staging_dir="$(mktemp -d "$parent/.${label}.staging-XXXXXX")"
+  confirm_path_edit "install $label skill" "$target_dir" || return
+  staging_dir="$(mktemp -d "$parent/.${label}.staging-XXXXXX")" || return
   require_path_within "$staging_dir" "$parent" "$label skill staging directory"
-  cp -Rp "$source_dir/." "$staging_dir/"
-  {
-    printf 'schema=1\n'
-    printf 'owner=lean-beam\n'
-    printf 'skill=%s\n' "$label"
-  } >"$staging_dir/$skill_owner_marker"
-  if [ -e "$target_dir" ]; then
-    rm -rf -- "$target_dir"
-  fi
-  mv "$staging_dir" "$target_dir"
-}
+  staged_skill="$staging_dir/${target_dir##*/}"
+  previous_skill="$staging_dir/previous/${target_dir##*/}"
+  active_skill_parent="$parent"
+  active_skill_staged="$staged_skill"
+  active_skill_previous="$previous_skill"
+  active_skill_label="$label"
+  active_skill_target="$target_dir"
+  active_skill_staging_dir="$staging_dir"
+  install_signal_cleanup_traps
 
-install_skills() {
-  local skills_home="$1"
-  require_absolute_path "$skills_home" "skills home"
-  ensure_dir_for_install "$skills_home" "skills home"
-  install_one_skill "$repo_root/skills/lean-beam" "$skills_home/lean-beam" "lean-beam"
-  if [ "$install_rocq_skill" -eq 1 ]; then
-    install_one_skill "$repo_root/skills/rocq-beam" "$skills_home/rocq-beam" "rocq-beam"
+  # Keep the previous directory until the staged directory has been published.
+  # Pass the parent to mv so a concurrent directory at the target cannot cause nesting.
+  if ! mkdir "$staged_skill" "$staging_dir/previous"; then
+    abort_skill_install "$parent" "$staging_dir" "$staged_skill" "$previous_skill" "$label" "$target_dir" \
+      "could not prepare staging directory for $label skill at $target_dir"
   fi
+  if ! cp -Rp "$source_dir/." "$staged_skill/" || [ ! -f "$staged_skill/SKILL.md" ]; then
+    abort_skill_install "$parent" "$staging_dir" "$staged_skill" "$previous_skill" "$label" "$target_dir" \
+      "could not stage $label skill for $target_dir"
+  fi
+  if ! printf 'schema=1\nowner=lean-beam\nskill=%s\n' "$label" >"$staged_skill/$skill_owner_marker"; then
+    abort_skill_install "$parent" "$staging_dir" "$staged_skill" "$previous_skill" "$label" "$target_dir" \
+      "could not mark staged $label skill for $target_dir"
+  fi
+  if ! (ensure_skill_target_replaceable "$target_dir" "$label"); then
+    rm -rf -- "$staging_dir"
+    clear_active_skill_state
+    return 1
+  fi
+  if [ -e "$target_dir" ]; then
+    if ! mv "$target_dir" "$staging_dir/previous/"; then
+      abort_skill_install "$parent" "$staging_dir" "$staged_skill" "$previous_skill" "$label" "$target_dir" \
+        "could not move previous $label skill aside at $target_dir"
+    fi
+  fi
+  if ! mv -n "$staged_skill" "$parent/" || [ -d "$staged_skill" ]; then
+    abort_skill_install "$parent" "$staging_dir" "$staged_skill" "$previous_skill" "$label" "$target_dir" \
+      "could not publish $label skill at $target_dir"
+  fi
+  active_skill_previous=""
+  rm -rf -- "$staging_dir"
+  clear_active_skill_state
 }
 
 install_skill_target() {
   local label="$1"
   local skills_home="$2"
-  install_skills "$skills_home"
-  printf '%s: %s: %s\n' "$label" "$(skill_install_names)" "$skills_home"
+  install_one_skill "$repo_root/skills/lean-beam" "$skills_home/lean-beam" "lean-beam" || return
+  installed_skill_targets+=("$label: lean-beam: $skills_home")
 }
 
 verify_skill_home_targets() {
   local skills_home="$1"
   require_absolute_path "$skills_home" "skills home"
   ensure_skill_target_replaceable "$skills_home/lean-beam" "lean-beam"
-  if [ "$install_rocq_skill" -eq 1 ]; then
-    ensure_skill_target_replaceable "$skills_home/rocq-beam" "rocq-beam"
-  fi
 }
 
 verify_requested_skill_targets() {
@@ -1393,56 +1852,66 @@ verify_requested_skill_targets() {
   if [ "$install_vibe_skills" -eq 1 ]; then
     verify_skill_home_targets "$vibe_skills_home"
   fi
+  if [ "$install_agy_skills" -eq 1 ]; then
+    verify_skill_home_targets "$agy_skills_home"
+  fi
 }
 
 prepare_install_environment() {
   require_elan
   prepared_repo_toolchain="$(awk 'NR==1 {print $1}' "$repo_root/lean-toolchain")"
   require_repo_toolchain "$prepared_repo_toolchain"
-  maybe_prompt_interactive_choices "$prepared_repo_toolchain"
-  resolve_prepared_toolchain_selection "$prepared_repo_toolchain"
-  validate_skill_selection
-  print_install_plan
+  validate_toolchain_flags
+  prepare_local_toolchains
+  if ! array_contains "$prepared_repo_toolchain" ${validated_toolchains[@]+"${validated_toolchains[@]}"}; then
+    die "pinned Lean toolchain is not in validated-lean-toolchains: $prepared_repo_toolchain"
+  fi
+  prepare_active_installation
+  maybe_prompt_interactive_choices
+  prepare_toolchain_plan
   approve_requested_writes
   ensure_install_root_ready
   acquire_install_lock
+  verify_active_installation
   ensure_runtime_artifacts
+  plan_agy_mcp_registration
   ensure_dir_for_install "$bin_home" "bin home"
   ensure_dir_for_install "$versions_root" "versions root"
-  ensure_dir_for_install "$state_root" "state root"
+}
+
+prepare_toolchain_plan() {
+  resolve_prepared_toolchain_selection
+  prepare_frontend_toolchain
 }
 
 prepare_install_version() {
   local staging_root="$1"
+  local source_commit_arg="-" retained_generation=""
+  retained_generation="$(retained_generation_directory)"
   stage_runtime_tree "$staging_root"
-  prepared_payload_id="$(hash_runtime_payload "$staging_root")"
-  prepared_version_root="$versions_root/$prepared_payload_id"
   prepared_source_commit="$(repo_source_commit)"
-  write_install_manifest \
-    "$staging_root/manifest.json" \
-    "$prepared_payload_id" \
-    "$prepared_source_commit" \
-    ${prepared_selected_toolchains[@]+"${prepared_selected_toolchains[@]}"}
+  if [ -n "$prepared_source_commit" ]; then
+    source_commit_arg="$prepared_source_commit"
+  fi
+  confirm_path_edit "construct complete target runtimes in staging" "$staging_root"
+  prepared_payload_id="$(BEAM_INSTALL_DOWNLOAD_TOOLCHAINS="$(printf '%s\n' ${prepared_download_toolchains[@]+"${prepared_download_toolchains[@]}"})" \
+    BEAM_INSTALL_RETAINED_GENERATION="$retained_generation" \
+    "$construction_tool" construct "$repo_root" "$prepared_frontend_prefix" "$staging_root" \
+    "$source_commit_arg" ${prepared_selected_toolchains[@]+"${prepared_selected_toolchains[@]}"})"
+  if [[ ! "$prepared_payload_id" =~ ^[0-9a-f]{64}$ ]]; then
+    die "construction tool did not return an installation generation"
+  fi
+  prepared_version_root="$versions_root/$prepared_payload_id"
   if [ -d "$prepared_version_root" ]; then
     validate_runtime_version_for_reuse "$prepared_version_root" "$prepared_payload_id"
-    refresh_reused_install_manifest \
-      "$staging_root" "$prepared_version_root" "$prepared_source_commit"
-    validate_runtime_version_for_reuse "$prepared_version_root" "$prepared_payload_id"
+    if ! cmp -s "$staging_root/manifest.json" "$prepared_version_root/manifest.json"; then
+      die "existing installation generation has a different manifest"
+    fi
     remove_owned_staging_dir "$staging_root"
     return 0
   fi
   move_staging_dir_into_versions "$staging_root" "$prepared_version_root"
   validate_runtime_version_for_reuse "$prepared_version_root" "$prepared_payload_id"
-}
-
-prebuild_install_bundles() {
-  local version_root="$1"
-  shift
-  local toolchain=""
-  for toolchain in "$@"; do
-    echo "prebuilding beam bundle for $toolchain" >&2
-    prebuild_bundle "$version_root" "$toolchain" "$install_bundles_root"
-  done
 }
 
 publish_runtime() {
@@ -1454,26 +1923,23 @@ publish_runtime() {
 }
 
 install_requested_skills() {
-  local target=""
   if [ "$install_codex_skills" -eq 1 ]; then
-    target="$(install_skill_target "Codex" "$codex_skills_home")"
-    installed_skill_targets+=("$target")
+    install_skill_target "Codex" "$codex_skills_home" || return
   fi
   if [ "$install_claude_skills" -eq 1 ]; then
-    target="$(install_skill_target "Claude Code" "$claude_skills_home")"
-    installed_skill_targets+=("$target")
+    install_skill_target "Claude Code" "$claude_skills_home" || return
   fi
   if [ "$install_pi_skills" -eq 1 ]; then
-    target="$(install_skill_target "Pi Agent" "$pi_skills_home")"
-    installed_skill_targets+=("$target")
+    install_skill_target "Pi Agent" "$pi_skills_home" || return
   fi
   if [ "$install_opencode_skills" -eq 1 ]; then
-    target="$(install_skill_target "OpenCode" "$opencode_skills_home")"
-    installed_skill_targets+=("$target")
+    install_skill_target "OpenCode" "$opencode_skills_home" || return
   fi
   if [ "$install_vibe_skills" -eq 1 ]; then
-    target="$(install_skill_target "Mistral Vibe" "$vibe_skills_home")"
-    installed_skill_targets+=("$target")
+    install_skill_target "Mistral Vibe" "$vibe_skills_home" || return
+  fi
+  if [ "$install_agy_skills" -eq 1 ]; then
+    install_skill_target "Antigravity" "$agy_skills_home" || return
   fi
 }
 
@@ -1503,177 +1969,90 @@ display_prepared_toolchain() {
   local toolchain="$1"
   if array_contains "$toolchain" ${prepared_custom_toolchains[@]+"${prepared_custom_toolchains[@]}"}; then
     printf '%s (custom)\n' "$toolchain"
-  elif array_contains "$toolchain" ${prepared_release_line_toolchains[@]+"${prepared_release_line_toolchains[@]}"}; then
-    printf '%s (release-line compatible)\n' "$toolchain"
   else
     printf '%s\n' "$toolchain"
   fi
 }
 
-print_prebuilt_toolchain_summary() {
+print_toolchain_list() {
+  local label="$1"
+  shift
   local toolchain=""
   if [ "$#" -eq 0 ]; then
-    print_field "prebuilt toolchains" "none"
+    print_field "$label" "none"
     return 0
   fi
-  print_field "prebuilt toolchains" "$(display_prepared_toolchain "$1")"
+  print_field "$label" "$(display_prepared_toolchain "$1")"
   shift
   for toolchain in "$@"; do
     print_field "" "$(display_prepared_toolchain "$toolchain")"
   done
 }
 
-skill_state_for_summary() {
-  if [ "$1" -eq 1 ]; then
-    printf '%s installed\n' "$(skill_install_names)"
-  else
-    printf 'not installed\n'
-  fi
-}
-
-mcp_state_for_summary() {
-  if [ "$1" -eq 1 ]; then
-    printf 'registered\n'
-  else
-    printf 'not registered\n'
-  fi
-}
-
-print_codex_followup_hint() {
-  local skill_installed="$1"
-  local mcp_registered="$2"
-  if [ "$skill_installed" -eq 0 ] && [ "$mcp_registered" -eq 0 ]; then
-    print_field "Codex setup" "$installer_cmd --codex --codex-mcp"
-  elif [ "$skill_installed" -eq 0 ]; then
-    print_field "Codex Lean skill" "$installer_cmd --codex"
-  elif [ "$mcp_registered" -eq 0 ]; then
-    print_field "Codex MCP" "$installer_cmd --codex-mcp"
-  fi
-}
-
-print_claude_followup_hint() {
-  local skill_installed="$1"
-  local mcp_registered="$2"
-  if [ "$skill_installed" -eq 0 ] && [ "$mcp_registered" -eq 0 ]; then
-    print_field "Claude Code setup" "$installer_cmd --claude --claude-mcp"
-  elif [ "$skill_installed" -eq 0 ]; then
-    print_field "Claude Lean skill" "$installer_cmd --claude"
-  elif [ "$mcp_registered" -eq 0 ]; then
-    print_field "Claude Code MCP" "$installer_cmd --claude-mcp"
-  fi
-}
-
-print_pi_followup_hint() {
-  local skill_installed="$1"
-  if [ "$skill_installed" -eq 0 ]; then
-    print_field "Pi Agent Lean skill" "$installer_cmd --pi"
-  fi
-}
-
-print_vibe_followup_hint() {
-  local skill_installed="$1"
-  local mcp_registered="$2"
-  if [ "$skill_installed" -eq 0 ] && [ "$mcp_registered" -eq 0 ]; then
-    print_field "Mistral Vibe setup" "$installer_cmd --vibe --vibe-mcp"
-  elif [ "$skill_installed" -eq 0 ]; then
-    print_field "Mistral Vibe Lean skill" "$installer_cmd --vibe"
-  elif [ "$mcp_registered" -eq 0 ]; then
-    print_field "Mistral Vibe MCP" "$installer_cmd --vibe-mcp"
-  fi
-}
-
-print_opencode_followup_hint() {
-  local skill_installed="$1"
-  local mcp_ready="$2"
-  if [ "$skill_installed" -eq 0 ] && [ "$mcp_ready" -eq 0 ]; then
-    print_field "OpenCode setup" "$installer_cmd --opencode --opencode-mcp"
-  elif [ "$skill_installed" -eq 0 ]; then
-    print_field "OpenCode Lean skill" "$installer_cmd --opencode"
-  elif [ "$mcp_ready" -eq 0 ]; then
-    print_field "OpenCode MCP" "$installer_cmd --opencode-mcp"
-  fi
-}
-
-print_install_references() {
-  print_field "Lean Beam help" "$bin_home/lean-beam help"
-  print_field "MCP help" "$bin_home/lean-beam-mcp --help"
-  print_field "setup guide" "$repo_root/docs/SETUP.md"
-  print_field "workflow guide" "$repo_root/skills/lean-beam/SKILL.md"
-  print_field "Rocq guide" "$repo_root/docs/ROCQ.md"
-}
-
 print_agent_setup_summary() {
-  local codex_skill_installed=0
-  local claude_skill_installed=0
-  local pi_skill_installed=0
-  local opencode_skill_installed=0
-  local vibe_skill_installed=0
-  local codex_mcp_registered=0
-  local claude_mcp_registered=0
-  local opencode_mcp_manual=0
-  local vibe_mcp_registered=0
+  local agent=""
+  local skill=""
+  local mcp=""
+  if [ -n "${installed_skill_targets[*]-}${registered_mcp_targets[*]-}${manual_mcp_targets[*]-}" ] ||
+    { [ "$register_agy_mcp" -eq 1 ] && [ "$agy_plan_token" = noop ]; }; then
+    print_section "$style_green" "Agent Setup This Run"
+    for agent in "Codex" "Claude Code" "Pi Agent" "OpenCode" "Mistral Vibe" "Antigravity"; do
+      skill=""
+      mcp=""
+      if target_list_contains_prefix "$agent" ${installed_skill_targets[@]+"${installed_skill_targets[@]}"}; then
+        skill="Lean skill installed"
+      fi
+      if target_list_contains_prefix "$agent" ${registered_mcp_targets[@]+"${registered_mcp_targets[@]}"}; then
+        mcp="MCP: registered this run"
+      elif target_list_contains_prefix "$agent" ${manual_mcp_targets[@]+"${manual_mcp_targets[@]}"}; then
+        mcp="MCP: manual setup below"
+      elif [ "$agent" = Antigravity ] && [ "$register_agy_mcp" -eq 1 ] && [ "$agy_plan_token" = noop ]; then
+        mcp="MCP: already registered"
+      fi
+      if [ -n "$skill" ] && [ -n "$mcp" ]; then
+        skill="$skill, "
+      fi
+      if [ -n "$skill$mcp" ]; then
+        print_field "$agent" "$skill$mcp"
+      fi
+    done
+  fi
+  print_field "inspect agents" "lean-beam doctor clients"
+  print_field "configure agents" "$installer_cmd --help"
+}
 
-  if target_list_contains_prefix "Codex" ${installed_skill_targets[@]+"${installed_skill_targets[@]}"}; then
-    codex_skill_installed=1
-  fi
-  if target_list_contains_prefix "Claude Code" ${installed_skill_targets[@]+"${installed_skill_targets[@]}"}; then
-    claude_skill_installed=1
-  fi
-  if target_list_contains_prefix "Pi Agent" ${installed_skill_targets[@]+"${installed_skill_targets[@]}"}; then
-    pi_skill_installed=1
-  fi
-  if target_list_contains_prefix "OpenCode" ${installed_skill_targets[@]+"${installed_skill_targets[@]}"}; then
-    opencode_skill_installed=1
-  fi
-  if target_list_contains_prefix "Mistral Vibe" ${installed_skill_targets[@]+"${installed_skill_targets[@]}"}; then
-    vibe_skill_installed=1
-  fi
-  if target_list_contains_prefix "Codex" ${registered_mcp_targets[@]+"${registered_mcp_targets[@]}"}; then
-    codex_mcp_registered=1
-  fi
-  if target_list_contains_prefix "Claude Code" ${registered_mcp_targets[@]+"${registered_mcp_targets[@]}"}; then
-    claude_mcp_registered=1
-  fi
-  if target_list_contains_prefix "OpenCode" ${manual_mcp_targets[@]+"${manual_mcp_targets[@]}"}; then
-    opencode_mcp_manual=1
-  fi
-  if target_list_contains_prefix "Mistral Vibe" ${registered_mcp_targets[@]+"${registered_mcp_targets[@]}"}; then
-    vibe_mcp_registered=1
-  fi
-
-  print_section "$style_green" "Agent Setup"
-  print_field "Codex" "skills: $(skill_state_for_summary "$codex_skill_installed"); MCP: $(mcp_state_for_summary "$codex_mcp_registered")"
-  print_field "Claude Code" "skills: $(skill_state_for_summary "$claude_skill_installed"); MCP: $(mcp_state_for_summary "$claude_mcp_registered")"
-  print_field "Pi Agent" "skills: $(skill_state_for_summary "$pi_skill_installed"); MCP: unsupported"
-  if [ "$opencode_mcp_manual" -eq 1 ]; then
-    print_field "OpenCode" "skills: $(skill_state_for_summary "$opencode_skill_installed"); MCP: opencode mcp add shown"
-  else
-    print_field "OpenCode" "skills: $(skill_state_for_summary "$opencode_skill_installed"); MCP: not registered"
-  fi
-  print_field "Mistral Vibe" "skills: $(skill_state_for_summary "$vibe_skill_installed"); MCP: $(mcp_state_for_summary "$vibe_mcp_registered")"
-  print_field "MCP restart" "restart active MCP client sessions to use this runtime"
-  print_codex_followup_hint "$codex_skill_installed" "$codex_mcp_registered"
-  print_claude_followup_hint "$claude_skill_installed" "$claude_mcp_registered"
-  print_pi_followup_hint "$pi_skill_installed"
-  print_opencode_followup_hint "$opencode_skill_installed" "$opencode_mcp_manual"
-  print_vibe_followup_hint "$vibe_skill_installed" "$vibe_mcp_registered"
-  if [ "$codex_skill_installed" -eq 0 ] && [ "$codex_mcp_registered" -eq 0 ] \
-    && [ "$claude_skill_installed" -eq 0 ] && [ "$claude_mcp_registered" -eq 0 ] \
-    && [ "$pi_skill_installed" -eq 0 ] \
-    && [ "$opencode_skill_installed" -eq 0 ] && [ "$opencode_mcp_manual" -eq 0 ] \
-    && [ "$vibe_skill_installed" -eq 0 ] && [ "$vibe_mcp_registered" -eq 0 ]; then
-    print_field "all agents" "$installer_cmd --all-skills --all-mcp"
-  fi
-  print_install_references
+toml_basic_string_escape() {
+  printf '%s\n' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
 
 print_manual_mcp_steps() {
+  local escaped_vibe_cmd=""
   if target_list_contains_prefix "OpenCode" ${manual_mcp_targets[@]+"${manual_mcp_targets[@]}"}; then
     print_section "$style_yellow" "Manual Step Required: OpenCode MCP"
     print_field "run" "opencode mcp add"
     print_field "name" "lean-beam"
     print_field "type" "local"
-    print_field "command" "$bin_home/lean-beam-mcp"
+    if [ "$mcp_toolset" = "core" ]; then
+      print_field "command" "$bin_home/lean-beam-mcp --toolset core"
+    else
+      print_field "command" "$bin_home/lean-beam-mcp"
+    fi
+  fi
+  if target_list_contains_prefix "Mistral Vibe" ${manual_mcp_targets[@]+"${manual_mcp_targets[@]}"}; then
+    escaped_vibe_cmd="$(toml_basic_string_escape "$bin_home/lean-beam-mcp")"
+    print_section "$style_yellow" "Manual Step Required: Mistral Vibe MCP"
+    print_field "config" "$vibe_mcp_config"
+    print_field "note" "remove any empty mcp_servers = [] line before appending this table"
+    printf '\n  [[mcp_servers]]\n' >&2
+    printf '  name = "lean-beam"\n' >&2
+    printf '  transport = "stdio"\n' >&2
+    printf '  command = ["%s"]\n' "$escaped_vibe_cmd" >&2
+    if [ "$mcp_toolset" = "core" ]; then
+      printf '  args = ["--toolset", "core"]\n' >&2
+    else
+      printf '  args = []\n' >&2
+    fi
+    printf '  tool_timeout_sec = 600\n' >&2
   fi
 }
 
@@ -1681,8 +2060,9 @@ print_install_summary() {
   print_section "$style_green" "Install Complete"
   print_field "commands" "$bin_home/{lean-beam,lean-beam-search,lean-beam-mcp}"
   print_field "runtime" "$current_root"
-  print_prebuilt_toolchain_summary "$@"
+  print_toolchain_list "Beam installed for" "$@"
   print_field "shell PATH" "$(install_path_status)"
+  print_field "MCP restart" "restart active MCP client sessions to use this runtime"
   print_agent_setup_summary
   print_manual_mcp_steps
 }
@@ -1695,18 +2075,17 @@ main() {
 
   confirm_path_edit "create Beam staging directory" "$install_root/.staging-XXXXXX"
   active_staging_root="$(mktemp -d "$install_root/.staging-XXXXXX")"
-  trap 'cleanup_failed_install' EXIT
   prepare_install_version "$active_staging_root"
   active_staging_root=""
-  trap 'release_install_lock' EXIT
 
-  prebuild_install_bundles "$prepared_version_root" ${prepared_selected_toolchains[@]+"${prepared_selected_toolchains[@]}"}
+  verify_active_installation
   publish_runtime "$prepared_version_root"
   register_requested_mcp_servers
   install_requested_skills
+  cleanup_install 0
   print_install_summary ${prepared_selected_toolchains[@]+"${prepared_selected_toolchains[@]}"}
-  release_install_lock
-  trap - EXIT
 }
 
-main "$@"
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi

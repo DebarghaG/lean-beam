@@ -52,27 +52,15 @@ private def validateWorkspaceBinding (workspace : WorkspaceBinding) : Except Str
   let rootPath := System.FilePath.mk workspace.root
   unless rootPath.isAbsolute do
     throw s!"session workspace '{workspace.workspaceId}' root is not absolute"
-  if let some leanCmd := workspace.leanCmd? then
-    if leanCmd.isEmpty then
-      throw s!"session workspace '{workspace.workspaceId}' Lean command must not be empty"
-  if let some plugin := workspace.plugin? then
-    if plugin.isEmpty then
-      throw s!"session workspace '{workspace.workspaceId}' Lean plugin must not be empty"
-  if let some rocqCmd := workspace.rocqCmd? then
-    if rocqCmd.isEmpty then
-      throw s!"session workspace '{workspace.workspaceId}' Rocq command must not be empty"
-  if let some toolchain := workspace.toolchain? then
-    if toolchain.isEmpty then
-      throw s!"session workspace '{workspace.workspaceId}' Lean toolchain must not be empty"
-  if workspace.toolchain?.isSome && workspace.leanCmd?.isNone then
-    throw s!"session workspace '{workspace.workspaceId}' cannot name a Lean toolchain without a Lean backend"
-  if workspace.leanCmd?.isSome != workspace.plugin?.isSome ||
-      workspace.leanCmd?.isSome != workspace.toolchain?.isSome then
-    throw s!"session workspace '{workspace.workspaceId}' must configure the Lean command, plugin, and toolchain together"
-  if workspace.leanCmd?.isNone && workspace.rocqCmd?.isNone then
-    throw s!"session workspace '{workspace.workspaceId}' must configure at least one backend"
+  if workspace.leanCmd.isEmpty then
+    throw s!"session workspace '{workspace.workspaceId}' Lean command must not be empty"
+  if workspace.plugin.isEmpty then
+    throw s!"session workspace '{workspace.workspaceId}' Lean plugin must not be empty"
+  if workspace.toolchain.isEmpty then
+    throw s!"session workspace '{workspace.workspaceId}' Lean toolchain must not be empty"
   if workspace.bundleId.isEmpty then
     throw s!"session workspace '{workspace.workspaceId}' bundle id must not be empty"
+
 private def validateSessionDescriptor (entry : SessionDescriptor) : Except String Unit := do
   if entry.daemonId.isEmpty then
     throw "session descriptor daemonId must not be empty"
@@ -82,25 +70,24 @@ private def validateSessionDescriptor (entry : SessionDescriptor) : Except Strin
     throw "session descriptor configuration hash must not be empty"
   if entry.daemonBin.isEmpty then
     throw "session descriptor daemon binary must not be empty"
+  unless (System.FilePath.mk entry.installationRoot).isAbsolute do
+    throw "session descriptor owning installation root must be absolute"
   if entry.port == 0 then
     throw "session descriptor port must be in range 1-65535"
   validateWorkspaceBinding entry.workspace
 
 def readRegistryAt (path : System.FilePath) : IO RegistryRead := do
-  let metadata? ←
+  let metadata ←
     try
-      pure <| some (← path.symlinkMetadata)
-    catch
-    | .noFileOrDirectory .. => pure none
-    | err =>
-        return .invalid <| .malformed s!"could not inspect registry: {err}"
-  let some metadata := metadata?
-    | return .absent
-  match metadata.type with
-  | .symlink =>
+      Beam.observeEntry path
+    catch err =>
+      return .invalid <| .malformed s!"could not inspect registry: {err}"
+  match metadata with
+  | .absent => return .absent
+  | .symlink | .junction =>
       return .invalid <| .unsafeLeaf
         s!"unsafe session descriptor {path}: symbolic links are not accepted"
-  | .dir | .other =>
+  | .directory | .reparse _ | .other =>
       return .invalid <| .unsafeLeaf
         s!"unsafe session descriptor {path}: expected a regular file"
   | .file => pure ()
@@ -130,12 +117,13 @@ def readRegistryAt (path : System.FilePath) : IO RegistryRead := do
 
 /-- Refuse to reopen an unsafe descriptor leaf for in-place lifecycle mutation. -/
 def requireRegularRegistryLeaf (path : System.FilePath) : IO Unit := do
-  let metadata ← path.symlinkMetadata
-  match metadata.type with
+  match ← Beam.observeEntry path with
   | .file => pure ()
-  | .symlink =>
+  | .symlink | .junction =>
       throw <| IO.userError s!"unsafe session descriptor {path}: symbolic links are not accepted"
-  | .dir | .other =>
+  | .absent =>
+      throw <| IO.Error.noFileOrDirectory path.toString 0 "session descriptor is absent"
+  | .directory | .reparse _ | .other =>
       throw <| IO.userError s!"unsafe session descriptor {path}: expected a regular file"
 
 def readRegistry (root : System.FilePath) : IO RegistryRead := do

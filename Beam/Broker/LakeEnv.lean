@@ -9,6 +9,7 @@ import Lake.Config.InstallPath
 import Lake.CLI.Serve
 import Lake.Load.Workspace
 import Beam.Broker.LakeHelper
+import Beam.CompilerRevision
 
 open System
 open Std
@@ -18,34 +19,19 @@ namespace Beam.Broker
 
 open Lake
 
-private def computeLakeEnv (leanCmd? : Option String) : IO Lake.Env := do
+private def computeLakeEnv (command : String) : IO Lake.Env := do
+  if command.trimAscii.isEmpty then throw <| IO.userError "empty selected Lean command"
+  let some lean ← Lake.findLeanCmdInstall? command
+    | throw <| IO.userError s!"could not load the selected Lean installation: {command}"
+  let lake := Lake.LakeInstall.ofLean lean
   let elan? ← Lake.findElanInstall?
-  let lean? ←
-    match leanCmd? with
-    | some leanCmd =>
-        if leanCmd.trimAscii.isEmpty then
-          pure none
-        else
-          Lake.findLeanCmdInstall? leanCmd
-    | none =>
-        pure none
-  let (lean?, lake?) ←
-    match lean? with
-    | some lean => pure (some lean, some (Lake.LakeInstall.ofLean lean))
-    | none =>
-        let (_, lean?, lake?) ← Lake.findInstall?
-        pure (lean?, lake?)
-  let some lean := lean?
-    | throw <| IO.userError "could not locate Lean installation for Lake workspace loading"
-  let some lake := lake?
-    | throw <| IO.userError "could not locate Lake installation for workspace loading"
   match ← (Lake.Env.compute lake lean elan?).toBaseIO with
   | .ok env => pure env
   | .error err => throw <| IO.userError s!"failed to compute Lake environment: {err}"
 
-/-- A `Workspace` contains live Lean values, so only load it across an exact Lean ABI match. -/
-private def canLoadWorkspaceInProcess (lakeEnv : Lake.Env) : Bool :=
-  !lakeEnv.lean.githash.isEmpty && lakeEnv.lean.githash == Lean.githash
+/-- Live Lean values require agreement with both the elaborating compiler and loaded runtime. -/
+private def compilerRevisionsMatch (lakeEnv : Lake.Env) : Bool :=
+  Beam.compilerRevisionsMatch Beam.compiledCompilerRevision Lean.githash lakeEnv.lean.githash
 
 private def detectConfigFile? (root : FilePath) : IO (Option (FilePath × FilePath)) := do
   let leanConfig := root / "lakefile.lean"
@@ -74,9 +60,16 @@ private def loadWorkspaceWithConfig (root : FilePath) (lakeEnv : Lake.Env)
     configFile := configFile
     updateToolchain := false
   }
-  let (ws?, log) ← LoggerIO.captureLog <| Lake.loadWorkspace loadConfig
-  let messages := log.entries.map fun entry => entry.toString
-  pure (ws?, messages)
+  let messages ← IO.mkRef (#[] : Array String)
+  let stderr ← IO.getStderr
+  let ws? ← LoggerIO.run?' (Lake.loadWorkspace loadConfig) fun entry => do
+    let text := entry.toString
+    messages.modify (·.push text)
+    -- Rendering uses the existing raw stderr channel. A presentation failure must not
+    -- change workspace loading or the invalid-configuration fallback below.
+    if entry.level ≥ Lake.LogLevel.info then
+      discard <| (do stderr.putStr (text ++ "\n"); stderr.flush).toBaseIO
+  pure (ws?, ← messages.get)
 
 private def loadWorkspaceFailureMessage
     (root : FilePath)
@@ -90,10 +83,10 @@ inductive WorkspaceLoadResult where
   | loaded (workspace : Workspace)
   | leanBuildMismatch
 
-def loadWorkspaceForRoot (root : FilePath) (leanCmd? : Option String) : IO WorkspaceLoadResult := do
+def loadWorkspaceForRoot (root : FilePath) (leanCmd : String) : IO WorkspaceLoadResult := do
   let (relConfigFile, configFile) ← detectConfigFile root
-  let lakeEnv ← computeLakeEnv leanCmd?
-  unless canLoadWorkspaceInProcess lakeEnv do
+  let lakeEnv ← computeLakeEnv leanCmd
+  unless compilerRevisionsMatch lakeEnv do
     return .leanBuildMismatch
   let (ws?, messages) ← loadWorkspaceWithConfig root lakeEnv relConfigFile configFile
   if let some ws := ws? then
@@ -101,24 +94,40 @@ def loadWorkspaceForRoot (root : FilePath) (leanCmd? : Option String) : IO Works
   else
     throw <| IO.userError <| loadWorkspaceFailureMessage root messages
 
-private def leanServerLakeEnvInProcess
+/-- Lean derives a document's module from the first matching source directory.
+    A shared worker mirrors the package's source roots for each client. Its imports
+    still come from the prepared project on the unchanged LEAN_PATH. -/
+private def serverEnvVars (ws : Workspace) : IO (Array (String × Option String)) := do
+  let some roots ← IO.getEnv "BEAM_POOL_SHARED_ROOTS" | return ws.augmentedEnvVars
+  let some lake ← IO.getEnv "BEAM_POOL_SHARED_LAKE"
+    | throw <| IO.userError "shared worker is missing its Lake setup command"
+  let dirs := (System.SearchPath.parse roots).flatMap fun root =>
+    ws.root.leanLibs.toList.map fun lib => root / ws.root.config.srcDir / lib.config.srcDir
+  let paths : System.SearchPath := dirs.eraseDups ++ ws.augmentedLeanSrcPath
+  return ws.augmentedEnvVars.map fun (key, value) =>
+    match key with
+    | "LEAN_SRC_PATH" => (key, some paths.toString)
+    | "LAKE" => (key, some lake)
+    | _ => (key, value)
+
+/-- Helper-side Lake evaluation for its bound target; never selects a process strategy. -/
+def computeServerEnvironment
     (root : FilePath)
-    (leanCmd? : Option String) : IO LeanServerLakeEnv := do
-  let lakeEnv ← computeLakeEnv leanCmd?
-  -- Always preserve the target runtime environment: the Beam plugin links against target Lean/Lake
-  -- libraries even when there is no Lake configuration or this Lake version cannot load it.
+    (leanCmd : String) : IO LeanServerLakeEnv := do
+  let lakeEnv ← computeLakeEnv leanCmd
+  unless compilerRevisionsMatch lakeEnv do
+    throw <| IO.userError "installed Lake helper and selected target have different compiler revisions; repair or reinstall this Beam installation"
+  -- A matching target without a Lake configuration still needs its base runtime environment.
   let fallback : LeanServerLakeEnv := {
     env := lakeEnv.vars
     moreServerArgs := #[]
   }
-  if !canLoadWorkspaceInProcess lakeEnv then
-    return fallback
   let some (relConfigFile, configFile) ← detectConfigFile? root
     | pure fallback
   let (ws?, messages) ← loadWorkspaceWithConfig root lakeEnv relConfigFile configFile
   if let some ws := ws? then
     pure {
-      env := ws.augmentedEnvVars
+      env := ← serverEnvVars ws
       moreServerArgs := ws.root.moreGlobalServerArgs
     }
   else
@@ -127,20 +136,5 @@ private def leanServerLakeEnvInProcess
         (Lake.invalidConfigEnvVar, some <| String.intercalate "\n" messages.toList)
       moreServerArgs := #[]
     }
-
-def leanServerLakeEnv
-    (root : FilePath)
-    (leanCmd? : Option String)
-    (lakeHelper? : Option FilePath := none) : IO LeanServerLakeEnv := do
-  match lakeHelper?, leanCmd? with
-  | some helper, some leanCmd =>
-      match ← runLakeHelperServerEnv helper ({
-          root := root.toString
-          leanCmd
-        } : LakeHelperEnvRequest) with
-      | .ok serverEnv => pure serverEnv
-      | .error failure => throw <| IO.userError failure.message
-  | _, _ =>
-      leanServerLakeEnvInProcess root leanCmd?
 
 end Beam.Broker

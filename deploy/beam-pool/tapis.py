@@ -7,13 +7,13 @@ import copy
 import hmac
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 
 class ApiError(RuntimeError):

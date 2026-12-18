@@ -10,10 +10,11 @@ import asyncio
 import contextlib
 import hmac
 import json
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 
-from .protocol import Failure, MAX_FRAME, canonical, fields, string
+from .protocol import MAX_FRAME, Failure, canonical, fields, string
 
 Emit = Callable[[dict], Awaitable[None]]
 Dispatch = Callable[[str, dict, Emit], Awaitable[dict]]
@@ -37,7 +38,7 @@ async def read_frame(reader: asyncio.StreamReader) -> dict:
             raise Failure("invalidParams", "frame exceeds limit or is incomplete")
         value = json.loads(line, object_pairs_hook=unique_object, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
         if not isinstance(value, dict):
-            raise ValueError("expected object")
+            raise Failure("invalidParams", "expected a JSON object")
         return value
     except (ValueError, UnicodeError) as error:
         raise Failure("invalidParams", "malformed JSON frame") from error
@@ -171,9 +172,8 @@ class RpcServer:
             pass
         except asyncio.CancelledError:
             raise
-        except Exception as error:
-            import sys
-            print(f"pool internal failure: {type(error).__name__}: {error}", file=sys.stderr)
+        except Exception:
+            logging.getLogger(__name__).exception("Unhandled pool connection failure")
             with contextlib.suppress(ConnectionError, OSError):
                 await send({"id": identity, "ok": False,
                             "error": Failure("internalError", "internal pool failure").json()})

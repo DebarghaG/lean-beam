@@ -195,7 +195,7 @@ private def checkPendingStoreResolve : IO Unit := do
   let pending ← mkPending
     (progress? := some { updates := 3, done := false })
   let id : RequestID := 7
-  PendingRequestStore.insert store id pending
+  discard <| PendingRequestStore.register store id pending
   let entries ← PendingRequestStore.snapshotEntries store
   require "pending store has inserted request" (entries.size == 1)
   let some pending ← PendingRequestStore.remove store id
@@ -215,7 +215,7 @@ private def checkPendingStoreResolve : IO Unit := do
   require "pending store is empty after remove"
     ((← PendingRequestStore.snapshot store).isEmpty)
 
-private def checkPendingStoreFailAll : IO Unit := do
+private def checkPendingStoreClose : IO Unit := do
   let store ← PendingRequestStore.create
   let firstProgress : SyncFileProgress := { updates := 5, done := false }
   let secondProgress : SyncFileProgress := { updates := 8, done := true }
@@ -223,9 +223,9 @@ private def checkPendingStoreFailAll : IO Unit := do
   let firstPending ← mkPending
     (progress? := some firstProgress) (cancelRef? := some cancelRef)
   let secondPending ← mkPending (progress? := some secondProgress)
-  PendingRequestStore.insert store 11 firstPending
-  PendingRequestStore.insert store 12 secondPending
-  PendingRequestStore.failAll store
+  discard <| PendingRequestStore.register store 11 firstPending
+  discard <| PendingRequestStore.register store 12 secondPending
+  PendingRequestStore.close store
     (responseFailureFor .workerExited "worker exited")
   for (label, pending, expectedCode, expectedProgress) in #[
       ("cancelled", firstPending, "requestCancelled", firstProgress),
@@ -234,24 +234,81 @@ private def checkPendingStoreFailAll : IO Unit := do
     match ← pending.awaitOutcome with
     | .ok _ =>
         throw <| IO.userError
-          s!"failAll resolves {label} pending request as an error: expected error"
+          s!"close resolves {label} pending request as an error: expected error"
     | .error failure =>
         discard <| requireFailureCode
-          s!"failAll resolves {label} pending request as an error"
+          s!"close resolves {label} pending request as an error"
           expectedCode failure
-        require s!"failAll preserves {label} pending request progress"
+        require s!"close preserves {label} pending request progress"
           (failure.fileProgress? == some expectedProgress)
-  require "failAll clears pending store"
+  require "close clears pending store"
     ((← PendingRequestStore.snapshot store).isEmpty)
+
+/-- Closing the channel is permanent, preserves the first cause, and settles late callers. -/
+private def checkPendingStoreClosedAdmission : IO Unit := do
+  let store ← PendingRequestStore.create
+  let failure := responseFailureFor .workerExited "original reader failure"
+  PendingRequestStore.close store failure
+  PendingRequestStore.close store (responseFailureFor .internalError "later cleanup failure")
+  let retained ← PendingRequestStore.failure? store
+  require "repeated close retains the first terminal failure"
+    (retained.any fun actual => toJson actual.error == toJson failure.error)
+  for cancelled in [false, true] do
+    let progress : SyncFileProgress := { updates := 17, done := false }
+    let pending ← mkPending (cancelRef? := some (← IO.mkRef cancelled)) (progress? := some progress)
+    require "closed channel rejects registration"
+      (!(← PendingRequestStore.register store 21 pending))
+    let some (some (.error _)) ← Beam.waitTaskWithTimeout pending.promise.result? 1000
+      | throw <| IO.userError "rejected registration did not settle its promise"
+    match ← pending.awaitOutcome with
+    | .ok _ => throw <| IO.userError "closed channel admitted a successful request"
+    | .error actual =>
+        discard <| requireFailureCode "rejected registration retains cancellation precedence"
+          (if cancelled then "requestCancelled" else "workerExited") actual
+        unless cancelled do
+          require "rejected registration retains the first failure" (toJson actual.error == toJson failure.error)
+        require "rejected registration retains its own progress" (actual.fileProgress? == some progress)
+  require "rejected registrations leave no pending requests"
+    ((← PendingRequestStore.snapshot store).isEmpty)
+
+/-- Either side may win admission, but closure must settle the request in both orders. -/
+private def checkPendingStoreCloseRace : IO Unit := do
+  for _ in [:8] do
+    let store ← PendingRequestStore.create
+    let pending ← mkPending
+    let start ← IO.Promise.new
+    let failure := responseFailureFor .workerExited "concurrent reader failure"
+    let registerTask ← IO.asTask (prio := Task.Priority.dedicated) do
+      discard <| IO.wait start.result?
+      PendingRequestStore.register store 22 pending
+    let closeTask ← IO.asTask (prio := Task.Priority.dedicated) do
+      discard <| IO.wait start.result?
+      PendingRequestStore.close store failure
+    start.resolve ()
+    try
+      let some (.ok _) ← Beam.waitTaskWithTimeout registerTask 1000
+        | throw <| IO.userError "registration racing closure did not finish"
+      let some (.ok ()) ← Beam.waitTaskWithTimeout closeTask 1000
+        | throw <| IO.userError "closure racing registration did not finish"
+      let some (some (.error actual)) ← Beam.waitTaskWithTimeout pending.promise.result? 1000
+        | throw <| IO.userError "closure racing registration left a pending request unresolved"
+      require "racing closure retains the typed failure" (toJson actual.error == toJson failure.error)
+      require "racing closure drains admitted requests" ((← PendingRequestStore.snapshot store).isEmpty)
+    finally
+      PendingRequestStore.close store failure
+      discard <| IO.wait registerTask
+      discard <| IO.wait closeTask
 
 private def checkPendingOutcomeCancellationPrecedence : IO Unit := do
   let progress : SyncFileProgress := { updates := 13, done := true }
   let backendFailure :=
     (responseFailureFor .contentModified "backend worker terminated")
       |>.withOptionalFileProgress (some progress)
-  let cancelRef ← IO.mkRef true
+  let cancelRef ← IO.mkRef false
   let cancelledPending ← mkPending (cancelRef? := some cancelRef)
   cancelledPending.promise.resolve (.error backendFailure)
+  -- Interpretation observes cancellation even when the backend failure settled first.
+  cancelRef.set true
   match ← cancelledPending.awaitOutcome with
   | .ok _ =>
       throw <| IO.userError "cancelled pending backend failure resolved as a success"
@@ -278,12 +335,41 @@ private def checkPendingOutcomeCancellationPrecedence : IO Unit := do
   cancelRef.set true
   let successPending ← mkPending (cancelRef? := some cancelRef)
   successPending.promise.resolve (.ok { result := Json.mkObj [("completed", toJson true)] })
+  match ← successPending.awaitRawOutcome with
+  | .error _ => throw <| IO.userError "raw completed success became cancellation"
+  | .ok result =>
+      requireJsonBool "raw completed success" "completed" true result.result
   match ← successPending.awaitOutcome with
   | .error failure =>
       throw <| IO.userError
         s!"completed backend success lost to later cancellation: {(toJson failure.toResponse).compress}"
   | .ok result =>
       requireJsonBool "completed backend success remains authoritative" "completed" true result.result
+
+private def checkPendingRawWorkerError : IO Unit := do
+  let cancelRef ← IO.mkRef false
+  let progress : SyncFileProgress := { updates := 3, done := false }
+  let pending ← mkPending (cancelRef? := some cancelRef) (progress? := some progress)
+  pending.resolveError .workerCrashed "worker ended"
+    (some <| Json.mkObj [("detail", toJson "preserved")])
+  cancelRef.set true
+  match ← pending.awaitRawOutcome with
+  | .ok _ => throw <| IO.userError "raw worker failure became success"
+  | .error failure =>
+      let error ← requireFailureCode "raw worker error" "workerCrashed" failure
+      require "raw worker message changed" (error.message == "worker ended")
+      let some data := error.data? | throw <| IO.userError "raw worker data lost"
+      requireJsonString "raw worker data" "detail" "preserved" data
+      require "raw worker progress lost" (failure.fileProgress? == some progress)
+  match ← pending.awaitOutcome with
+  | .ok _ => throw <| IO.userError "cancelled worker failure became success"
+  | .error failure =>
+      discard <| requireFailureCode "worker caller cancellation" "requestCancelled" failure
+      require "worker cancellation progress lost" (failure.fileProgress? == some progress)
+  match ← pending.awaitRawOutcome with
+  | .ok _ => throw <| IO.userError "presentation mutated shared outcome"
+  | .error failure =>
+      discard <| requireFailureCode "shared worker error after presentation" "workerCrashed" failure
 
 private def checkPendingResolveError : IO Unit := do
   let expectedProgress : SyncFileProgress := { updates := 4, done := false }
@@ -313,8 +399,9 @@ private def mkRange (startLine startCharacter endLine endCharacter : Nat) : Rang
   «end» := { line := endLine, character := endCharacter }
 }
 
-private def mkFileProgress (ranges : Array Range) : LeanFileProgressParams := {
-  textDocument := { uri := "file:///workspace/Foo.lean", version? := some 1 }
+private def mkFileProgress (ranges : Array Range)
+    (version? : Option Nat := some 1) : LeanFileProgressParams := {
+  textDocument := ⟨"file:///workspace/Foo.lean", version?⟩
   processing := ranges.map fun range => { range }
 }
 
@@ -400,6 +487,26 @@ private def checkSyncFileProgressLines : IO Unit := do
   requireFieldAbsent "finished progress" "line" renderedProgress
   requireFieldAbsent "finished progress" "totalLines" renderedProgress
   requireJsonInt "finished progress" "rangeEndLine" 13 renderedProgress
+
+/-- Both wire encodings of an unknown version must preserve progress selection. -/
+private def checkSyncFileProgressVersionSelection : IO Unit := do
+  let uri := "file:///workspace/Foo.lean"
+  for (versionFields, expectedUpdates) in [
+      ([], 1), ([("version", Json.null)], 1),
+      ([("version", toJson (0 : Nat))], 0),
+      ([("version", toJson (1 : Nat))], 1),
+      ([("version", toJson (2 : Nat))], 1)] do
+    let param := Json.mkObj [
+      ("textDocument", Json.mkObj (("uri", toJson uri) :: versionFields)),
+      ("processing", toJson (mkFileProgress #[mkRange 0 0 1 0]).processing)]
+    let pending ← mkPending
+      (progress? := some {})
+      (tracked? := some (uri, 1))
+    PendingRequest.observeProgress pending param
+    let some progress ← pending.progressRef.get
+      | throw <| IO.userError "versioned fileProgress cleared progress"
+    require s!"fileProgress version filtering: {param.compress}"
+      (progress.updates == expectedUpdates)
 
 private def checkDiagnosticLineCanExceedProgressRange : IO Unit := do
   let active ← observeFileProgress {} #[mkRange 0 0 1 0]
@@ -507,11 +614,15 @@ def main : IO Unit := do
   checkActiveRegistryCloseDrain
   checkPendingCancellationIdentity
   checkPendingStoreResolve
-  checkPendingStoreFailAll
+  checkPendingStoreClose
+  checkPendingStoreClosedAdmission
+  checkPendingStoreCloseRace
   checkPendingOutcomeCancellationPrecedence
+  checkPendingRawWorkerError
   checkPendingResolveError
   checkSyncFileProgressDisplay
   checkSyncFileProgressLines
+  checkSyncFileProgressVersionSelection
   checkDiagnosticLineCanExceedProgressRange
   checkDiagnosticEmitterFailureIsolation
   checkProgressEmitterFailureIsolation

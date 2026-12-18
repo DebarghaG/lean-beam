@@ -36,7 +36,11 @@ instance : FromJson Descriptor where
           found || field != "root"
         if hasUnexpectedField then
           throw "workspace descriptor accepts only the 'root' field"
-        pure { root := ← json.getObjValAs? String "root" }
+        let value ← match json.getObjVal? "root" with
+          | .ok value => pure value
+          | .error _ => throw "root: required value is missing (string expected)"
+        let root ← (fromJson? (α := String) value).mapError fun _ => "root: string expected"
+        pure { root }
     | other =>
         throw s!"workspace descriptor must be an object, got {other.compress}"
 
@@ -162,14 +166,12 @@ structure ListEntry where
   workspaceId : WorkspaceId
   root : System.FilePath
   leanActive : Bool
-  rocqActive : Bool
 
 instance : ToJson ListEntry where
   toJson entry := Json.mkObj [
     ("workspace_id", toJson entry.workspaceId),
     ("root", toJson entry.root.toString),
-    ("lean_active", toJson entry.leanActive),
-    ("rocq_active", toJson entry.rocqActive)
+    ("lean_active", toJson entry.leanActive)
   ]
 
 instance : FromJson ListEntry where
@@ -177,8 +179,7 @@ instance : FromJson ListEntry where
     let workspaceId ← decodeWorkspaceIdField json
     let root ← json.getObjValAs? String "root"
     let leanActive ← json.getObjValAs? Bool "lean_active"
-    let rocqActive ← json.getObjValAs? Bool "rocq_active"
-    pure { workspaceId, root := System.FilePath.mk root, leanActive, rocqActive }
+    pure { workspaceId, root := System.FilePath.mk root, leanActive }
 
 structure ListResult where
   workspaces : Array ListEntry := #[]

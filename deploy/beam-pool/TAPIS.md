@@ -1,17 +1,13 @@
-# Tapis
+# Run Counterpoint on Tapis
 
-Agents run the usual Beam CLI/MCP on their own Linux machine. The default Tapis plan runs one
-gateway and one-CPU workers. A local stunnel process connects Beam to Tapis's TLS/SNI ingress.
+Run the gateway and workers on [Tapis Pods](https://tapis.readthedocs.io/en/latest/technical/pods.html).
+On your Linux machine, stunnel forwards requests from the Beam CLI or MCP server to the
+gateway over TLS.
 
-Build and publish the [pool image](Dockerfile) with a fixed release tag. Have a Tapis
-administrator allowlist its repository. Workers for one project need the same architecture and
-runtime. Use the same Lean version and compatible native artifacts on the agent machine.
-The image includes Lean 4.33 and a prepared Mathlib environment at `/project`, without an
-example proof. Use the same image and platform for workers and agent-side MCP. Attach a copy of
-`/project` before adding private proof files; Beam sends source edits to the workers.
-Put proofs in `Proofs.lean` or under `Proofs/`, the workspace's registered Lean library.
-Private dependencies need an identical prepared snapshot on both sides.
-Workloads, credentials, and benchmark results stay outside the image.
+Build the [pool image](Dockerfile) with a fixed release tag and test it locally with four
+MCP clients. It includes Beam, Lean and a Mathlib project at `/project`. Use the same image
+and CPU architecture on all workers. The client needs matching Lean and native libraries.
+Keep private proofs, credentials and benchmark results out of the image.
 
 ```bash
 docker build -f deploy/beam-pool/Dockerfile -t YOUR_ACCOUNT/lean-beam:YOUR_RELEASE .
@@ -20,10 +16,17 @@ BEAM_POOL_IMAGE=YOUR_ACCOUNT/lean-beam:YOUR_RELEASE BEAM_POOL_TEST_MATHLIB=1 \
   python3 tests/test-beam-pool-tls.py
 ```
 
+Publish the tested image with `docker push YOUR_ACCOUNT/lean-beam:YOUR_RELEASE` and ask a
+Tapis administrator to approve the repository.
+
 ## Create the pool
 
-Put `TAPIS_URL=https://tacc.tapis.io`, `TAPIS_ACCESS_TOKEN`, and a random `BEAM_POOL_TOKEN`
-in a private environment file outside Git. Generate the pool token once and retain it:
+Store `TAPIS_URL=https://tacc.tapis.io` and `TAPIS_ACCESS_TOKEN` in `/path/to/tapis.env`
+outside the checkout. Generate `BEAM_POOL_TOKEN` once in a separate file, `.beam/pool.env`.
+Clients only need the second file.
+
+`plan` writes pod definitions locally. Check the settings below before running `up`, which
+starts two workers and a gateway.
 
 ```bash
 mkdir -p .beam
@@ -35,35 +38,44 @@ python3 deploy/beam-pool/tapis.py --env-file /path/to/tapis.env --env-file .beam
   up .beam/tapis-plan.json --workers 2
 ```
 
-The helper checks image approval and existing pod definitions before creating resources.
-It creates a shared Tapis secret, two workers, and the gateway. Rerunning with `--workers 4`
-adds workers without restarting the gateway. The plan reserves addresses for up to 20 workers;
-it only creates the requested number. It never stops or replaces existing pods.
+`up` checks image approval and existing pod definitions before creating the shared secret
+and missing pods. It starts stopped pods and leaves running ones alone.
 
-Workers default to 12 GiB for Mathlib and up to four cached client workspaces. Use `--memory MIB`
-to change this after measuring your workload. For other prepared dependencies, add
-`--snapshot SNAPSHOT_ID`; the snapshot must contain the prepared project at its root.
-The Tapis plan allows 105 seconds per worker request, including workspace initialization.
-The client's 120-second deadline includes queueing, so bursts of new Mathlib workspaces can
-still time out. Measure cold starts separately from warm proof requests.
-Pods stop after 12 hours by default; change `time_to_stop_default` to `-1`
-in the plan before creating a long-lived service. Gateway restarts lose all handles.
+The default plan lists 20 worker addresses. Repeat just the `up` command with `--workers 4`
+to add two workers. A smaller count leaves extra workers running.
 
-`--site` and `--tenant` default to `tacc`. Worker addresses use Tapis's current internal service
-naming convention, `pods-SITE-TENANT-POD`. Confirm gateway-to-worker DNS and connectivity in
-your tenant. Individual workers use `local_only` networking. Do not put one load-balanced
-address in front of all workers: continuation handles belong to individual workers.
+To change the defaults before deployment, edit the plan or regenerate it with these options.
 
-## Connect the agents
+- Each worker gets one CPU, 12 GiB of memory and up to four cached workspaces. Use
+  `--memory MIB` to change the memory limit.
+- `--snapshot SNAPSHOT_ID` mounts a read-only project at `/project`. Put the built project
+  at the snapshot root and use an identical copy on the client.
+- Pods stop after 12 hours. For a long-running service, set `time_to_stop_default` to `-1`
+  in the plan. A gateway restart invalidates all handles.
+
+Each worker has 105 seconds to load the workspace and run the request. The client's
+120-second timeout includes queueing. Loading Mathlib for several new clients at once
+can exhaust that time.
+
+`--site` and `--tenant` default to `tacc`. Check that the gateway can reach each worker at
+`pods-SITE-TENANT-POD`, for example `pods-tacc-tacc-beamw01`. Keep `local_only` networking
+and a separate address per worker so continuations reach the worker holding the proof.
+
+## Connect a client
+
+On the deployment machine, read the gateway hostname from the `beampool` row.
 
 ```bash
 python3 deploy/beam-pool/tapis.py --env-file /path/to/tapis.env status .beam/tapis-plan.json
 ```
 
-Copy [stunnel.conf](stunnel.conf) locally and replace every `GATEWAY_HOST` with the gateway's
-returned hostname. Install stunnel and run `stunnel /path/to/stunnel.conf`. It verifies the
-gateway certificate and listens only on loopback. The CA bundle path in the example is for
-Debian/Ubuntu. Then load the same pool token and attach the project:
+On the client, install stunnel and copy [stunnel.conf](stunnel.conf). Replace every
+`GATEWAY_HOST` with that hostname. Adjust the Debian/Ubuntu CA bundle path if needed.
+Run `stunnel /path/to/stunnel.conf` to verify the gateway certificate and listen on
+`127.0.0.1:9000`. Leave it running.
+
+Copy `/project` from the image or snapshot to `/path/to/project`. In another terminal,
+load `.beam/pool.env` and attach the copy before adding proofs.
 
 ```bash
 set -a
@@ -75,33 +87,34 @@ export BEAM_LEAN_POOL_CONFIG="$PWD/.beam/pool.json"
 scripts/beam-pool status --endpoint 127.0.0.1:9000
 ```
 
-Start the usual Beam CLI/MCP with those environment variables. Agents need no Tapis token;
-that token is only for deployment. Tapis's HTTP `tapis_auth` does not authenticate this TCP
-endpoint. Beam authenticates requests with the shared pool token. Use separate local worktrees
-for independently editing agents.
+Start the CLI or MCP server in this environment. The pool token authenticates TCP requests.
+Tapis HTTP `tapis_auth` does not apply here.
 
-## Check it
+Add proofs in `Proofs.lean` or `Proofs/`. Beam sends edits to the workers. Give agents separate
+local worktrees if they edit independently.
 
-Tapis `AVAILABLE` only means the container is running. Require two ready workers in Beam's
-status output, then test proofs, cancellation, and continuations through the external endpoint.
+## Test the deployment
+
+Both checks run locally. The first uses a mock Tapis API. The second starts a Docker pool.
 
 ```bash
 python3 tests/test-beam-pool-tapis.py
 BEAM_POOL_IMAGE=YOUR_ACCOUNT/lean-beam:YOUR_RELEASE python3 tests/test-beam-pool-tls.py
 ```
 
-The Docker test uses two workers, Traefik v3.6.2, stunnel, and two MCP clients by default. It checks
-concurrent proofs, rejected tactics, queued/running cancellation, retained handles, and source
-isolation. It removes its containers afterward. It does not contact Tapis.
+Docker runs two workers behind Traefik v3.6.2 and stunnel. Two MCP clients test parallel
+proofs, rejected tactics, queued and running cancellation, handle reuse and isolated edits.
+The test removes its containers afterwards.
 
-For a dedicated two-worker Tapis pilot, run the same test with `--client`, setting
-`BEAM_POOL_TOKEN`, `BEAM_POOL_TEST_PROJECT` to the matching prepared environment, and optionally
-`BEAM_POOL_TEST_ENDPOINT` to the local adapter address. Set `BEAM_POOL_TEST_MATHLIB=1` for Mathlib.
-That mode also checks native-code tactics and importing a saved checkpoint on a worker.
-This needs the test script, its fixture, and matching Beam binaries on the agent machine.
+Use `--client` only on an idle pool with exactly two workers. Tapis reports `AVAILABLE`
+once a container starts. Wait for `scripts/beam-pool status` to show two ready workers,
+no running or queued requests and no handles.
 
-Tested on the live `tacc` tenant on 2026-09-21 with two one-CPU workers. The `tests/pool_project`
-pilot covered eight concurrent proofs, rejected tactics, cancellation, handles, and isolated edits.
-TLS verification, internal worker DNS, and repeatable `up` passed.
+On the client, set `BEAM_POOL_TOKEN` and point `BEAM_POOL_TEST_PROJECT` at an unedited copy
+of the project. Set `BEAM_POOL_TEST_ENDPOINT` if stunnel uses a different address. Run
+`python3 tests/test-beam-pool-tls.py --client` from the matching checkout with Beam installed.
+For Mathlib, set `BEAM_POOL_TEST_MATHLIB=1` to include native tactics and checkpoint imports.
 
-Platform reference: [Tapis Pods](https://tapis.readthedocs.io/en/latest/technical/pods.html).
+The 2026-09-21 test on `tacc` used `tests/pool_project` and two one-CPU workers. It covered
+eight concurrent proofs, rejected tactics, cancellation, handles, isolated edits, TLS,
+internal DNS and a second `up`. It predates the current Mathlib image.

@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import socket
 import time
 import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 
-from .protocol import (Failure, boolean, fields, natural, relative_path, string)
-from .transport import Emit, rpc
+from .protocol import Failure, boolean, fields, natural, relative_path, string
 from .revisions import CHUNK_SIZE, Revisions
+from .transport import Emit, rpc
 
 
 @dataclass
@@ -19,6 +20,39 @@ class Peer:
     endpoint: tuple[str, int]
     info: dict = field(default_factory=dict)
     busy: int = 0
+    # Workspaces this gateway sent the worker, least recently used first, and the worker
+    # generation they belong to. Mirrors the worker's own cache; only affinity routing uses it.
+    workspaces: OrderedDict[tuple[str, str], float] = field(default_factory=OrderedDict)
+    workspaces_of: str = ""
+    info_at: float = 0.0      # when the latest info was requested
+    idle_since: float = 0.0   # when the last job sent here finished
+    avoid_until: float = 0.0  # new workspaces go elsewhere until then
+
+    def holds(self, workspace: tuple[str, str]) -> bool:
+        return self.workspaces_of == self.info.get("generation") and workspace in self.workspaces
+
+    def remember(self, workspace: tuple[str, str], limit: int) -> None:
+        if self.workspaces_of != self.info["generation"]:
+            self.workspaces.clear()
+            self.workspaces_of = self.info["generation"]
+        self.workspaces[workspace] = time.monotonic()
+        self.workspaces.move_to_end(workspace)
+        while len(self.workspaces) > limit:
+            self.workspaces.popitem(last=False)
+
+    def forget(self, workspace: tuple[str, str]) -> None:
+        """The worker could not serve this workspace. Without the pause, having lost a workspace would
+        make a broken worker the cheapest place for the next one."""
+        self.workspaces.pop(workspace, None)
+        self.avoid_until = time.monotonic() + 30
+
+    def draining(self) -> bool:
+        """The worker still reports work although this gateway has none there, as after a cancellation
+        that outlived its grace period. It would reject another request."""
+        return not self.busy and self.info_at > self.idle_since and self.info["busy"] >= self.info["slots"]
+
+    def available(self) -> bool:
+        return self.busy < self.info["slots"] and not self.draining()
 
 
 @dataclass
@@ -30,6 +64,7 @@ class Handle:
     path: str
     group: str
     revision: str
+    workspace: tuple[str, str]
     touched: float = field(default_factory=time.monotonic)
     users: int = 0
     consuming: bool = False
@@ -42,6 +77,7 @@ class Job:
     group: str
     result: asyncio.Future
     emit: Emit
+    workspace: tuple[str, str]
     handle: Handle | None = None
     consumes: bool = False
     reservation: int = 0
@@ -53,8 +89,12 @@ class Pool:
     def __init__(self, endpoints: list[tuple[str, int]], token: str, *, dns: tuple[str, int] | None = None,
                  max_queue: int = 256, per_group: int = 64, max_handles: int = 4096,
                  timeout: float = 120, handle_ttl: float = 900,
-                 max_project_bytes: int = 1024 * 1024 * 1024):
+                 max_project_bytes: int = 1024 * 1024 * 1024, affinity_contexts: int = 0,
+                 affinity_place: str = "free", max_revisions: int = 256):
+        if affinity_place not in {"free", "best"}:
+            raise Failure("invalidParams", "affinity_place must be 'free' or 'best'")
         self.endpoints, self.token, self.dns = endpoints, token, dns
+        self.affinity_contexts, self.affinity_place = affinity_contexts, affinity_place
         self.max_queue, self.per_group, self.max_handles = max_queue, per_group, max_handles
         self.timeout, self.handle_ttl = timeout, handle_ttl
         self.peers: dict[tuple[str, int], Peer] = {}
@@ -69,7 +109,7 @@ class Pool:
         self.closing = False
         self.cursor = 0
         self.expiry_lock = asyncio.Lock()
-        self.projects = Revisions(max_bytes=max_project_bytes)
+        self.projects = Revisions(max_bytes=max_project_bytes, max_revisions=max_revisions)
 
     def pinned_revisions(self) -> set[str]:
         return ({h.revision for h in self.handles.values()} |
@@ -116,16 +156,18 @@ class Pool:
 
         async def update(endpoint: tuple[str, int]) -> None:
             peer = self.peers.setdefault(endpoint, Peer(endpoint))
+            asked = time.monotonic()
             try:
                 info = await rpc(endpoint, self.token, "info", {}, timeout=3)
                 fields(info, {"snapshot", "runtime", "generation", "slots", "busy", "handles",
                               "ready", "completed", "failures", "restarts"})
                 if natural(info, "slots") == 0:
                     raise Failure("protocolError", "worker has no slots")
+                natural(info, "busy")
                 for key in ("snapshot", "runtime", "generation"):
                     string(info, key, 128)
                 boolean(info, "ready")
-                peer.info = info
+                peer.info, peer.info_at = info, asked
             except Failure:
                 peer.info["ready"] = False
         await asyncio.gather(*(update(e) for e in endpoints))
@@ -156,7 +198,7 @@ class Pool:
                 if not peer.info.get("ready"):
                     self.handles.pop(identity, None)
                     continue
-                if peer.busy >= peer.info.get("slots", 1):
+                if not peer.available():
                     break
                 peer.busy += 1
                 handle.users += 1
@@ -172,6 +214,7 @@ class Pool:
                 finally:
                     handle.users -= 1
                     peer.busy -= 1
+                    peer.idle_since = time.monotonic()
                     self.wakeup.set()
                 self.handles.pop(identity, None)
 
@@ -212,7 +255,8 @@ class Pool:
             return await rpc(peer.endpoint, self.token, "describe", args)
         handle = None
         if op == "runAt":
-            fields(args, {"snapshot", "path", "line", "character", "text", "store", "group", "source", "revision"})
+            fields(args, {"snapshot", "path", "line", "character", "text", "store", "group", "source", "revision"},
+                   {"profile"})
             string(args, "snapshot", 128)
             relative_path(string(args, "path", 4096))
             natural(args, "line")
@@ -221,7 +265,7 @@ class Pool:
             boolean(args, "store")
         elif op in {"runWith", "release"}:
             required = {"handle", "text", "linear", "source", "group"} if op == "runWith" else {"handle", "group"}
-            fields(args, required)
+            fields(args, required, {"profile"} if op == "runWith" else set())
             handle = self.get_handle(string(args, "handle", 128))
             if op == "runWith":
                 string(args, "text")
@@ -230,13 +274,17 @@ class Pool:
                 raise Failure("handleBusy", "consuming or releasing a handle requires its readers to finish")
         else:
             raise Failure("invalidParams", "unknown pool operation")
+        if "profile" in args:
+            boolean(args, "profile")
         group = string(args, "group", 128)
         if handle and handle.group != group:
             raise Failure("contentModified", "handle belongs to another workspace")
+        workspace = handle.workspace if handle else ("", "")
         if op == "runAt":
             revision = self.projects.get(string(args, "revision", 128), group)
             if revision.snapshot != args["snapshot"]:
                 raise Failure("contentModified", "revision belongs to another prepared project")
+            workspace = group, revision.environment  # The worker keys its workspaces the same way.
         if "source" in args:
             string(args, "source", 3 * 1024 * 1024)
         if self.closing:
@@ -252,7 +300,7 @@ class Pool:
             handle.users += 1
             handle.consuming = consumes
         job = Job(op, args, group, asyncio.get_running_loop().create_future(), emit,
-                  handle, consumes, reservation)
+                  workspace, handle, consumes, reservation)
         # Observe failures after the requesting connection has gone away.
         job.result.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
         self.jobs.add(job)
@@ -285,7 +333,7 @@ class Pool:
             peer = job.handle.peer
             if peer.info.get("generation") != job.handle.generation or not peer.info.get("ready"):
                 raise Failure("contentModified", "owning worker is unavailable")
-            return peer if peer.busy < peer.info["slots"] else None
+            return peer if peer.available() else None
         snapshot = job.handle.snapshot if job.handle else job.args["snapshot"]
         matching = [p for p in self.peers.values() if p.info.get("snapshot") == snapshot]
         if not matching and any(p.info.get("ready") for p in self.peers.values()):
@@ -294,13 +342,47 @@ class Pool:
         runtimes = {p.info["runtime"] for p in peers}
         if len(runtimes) > 1:
             raise Failure("contentModified", "snapshot has incompatible worker runtimes")
-        peers = [p for p in peers if p.busy < p.info["slots"]]
+        if self.affinity_contexts:
+            return self.affine_peer(job.workspace, peers)
+        peers = [p for p in peers if p.available()]
         if not peers:
             return None
         least = min(p.busy / p.info["slots"] for p in peers)
         candidates = [p for p in peers if p.busy / p.info["slots"] == least]
         self.cursor += 1
         return candidates[self.cursor % len(candidates)]
+
+    def affine_peer(self, workspace: tuple[str, str], peers: list[Peer]) -> Peer | None:
+        """Choose the worker that holds this workspace, or the one that loses least by loading it.
+
+        Loading a workspace means importing its environment, which takes far longer than most probes,
+        so a probe waits for its busy worker instead of moving to an idle one. A workspace no worker
+        holds goes where it evicts least. With affinity_place "free" (the default) that is the free
+        worker that evicts least. With "best" it waits for the worker that evicts least even when that
+        worker is busy, which avoids evicting a workspace still in use in a small pool, but in a large
+        pool every new workspace then waits for the same worker.
+        """
+        if not peers:
+            return None
+
+        def load(peer: Peer) -> float:
+            return peer.busy / peer.info["slots"]
+
+        def cost(peer: Peer) -> tuple:
+            held = peer.workspaces if peer.workspaces_of == peer.info["generation"] else {}
+            return len(held) >= self.affinity_contexts, len(held), next(iter(held.values()), 0.0), load(peer)
+
+        holders = [p for p in peers if p.holds(workspace)]
+        if holders:
+            return min((p for p in holders if p.available()), key=load, default=None)
+        # A release may have freed the only idle worker since its last budget error.
+        # For free placement, prefer unpenalized peers among those that can run now.
+        if self.affinity_place == "free":
+            peers = [p for p in peers if p.available()]
+        now = time.monotonic()
+        usable = [p for p in peers if p.avoid_until <= now] or peers
+        peer = min(usable, key=cost, default=None)
+        return peer if peer and peer.available() else None
 
     async def schedule(self) -> None:
         while True:
@@ -330,6 +412,8 @@ class Pool:
                         self.queued -= 1
                         made_progress = True
                         if peer:
+                            if self.affinity_contexts and job.op != "release":
+                                peer.remember(job.workspace, self.affinity_contexts)
                             peer.busy += 1
                             self.running += 1
                             job.task = asyncio.create_task(self.execute(job, peer))
@@ -343,6 +427,7 @@ class Pool:
         if task.cancelled() and not job.result.done():
             job.result.set_exception(Failure("requestCancelled", "request cancelled"))
         peer.busy -= 1
+        peer.idle_since = time.monotonic()
         self.running -= 1
         self.retire(job)
         self.wakeup.set()
@@ -366,7 +451,7 @@ class Pool:
 
         async def call(op: str, args: dict) -> dict:
             if op in {"runAt", "runWith"} and "source" in job.args:
-                args = args | {"source": job.args["source"]}
+                args = args | {"source": job.args["source"], "profile": job.args.get("profile", False)}
             reply = await rpc(peer.endpoint, self.token, op, common | args, job.emit,
                               timeout=max(0.001, self.timeout - (time.monotonic() - job.created)))
             fields(reply, {"generation", "result"})
@@ -418,7 +503,8 @@ class Pool:
             if raw is not None:
                 identity = uuid.uuid4().hex
                 revision_id = job.handle.revision if job.handle else job.args["revision"]
-                self.handles[identity] = Handle(peer, generation, raw, snapshot, path, job.group, revision_id)
+                self.handles[identity] = Handle(peer, generation, raw, snapshot, path, job.group, revision_id,
+                                                job.workspace)
                 result["next_handle"] = identity
             if not job.result.done():
                 job.result.set_result({"result": result})
@@ -432,10 +518,13 @@ class Pool:
             # RPC deadlines also wait for drain; only an uncertain transport retires the peer.
             if error.code == "workerLost":
                 peer.info["ready"] = False
+            if self.affinity_contexts and error.code in {"internalError", "resourceExhausted"}:
+                peer.forget(job.workspace)
             if not job.result.done():
                 job.result.set_exception(error)
             self.failed += 1
-        except Exception as error:
+        except Exception:
+            logging.getLogger(__name__).exception("Unhandled worker operation failure")
             if not job.result.done():
-                job.result.set_exception(Failure("internalError", str(error)))
+                job.result.set_exception(Failure("internalError", "worker operation failed"))
             self.failed += 1

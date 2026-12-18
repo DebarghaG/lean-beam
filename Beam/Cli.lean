@@ -6,14 +6,17 @@ Author: Emilio J. Gallego Arias
 
 import Beam.Cli.Args
 import Beam.Cli.Commands
-import Beam.Cli.Project
+import Beam.Cli.Installation
 
 namespace Beam.Cli
 
-def main (args : List String) : IO Unit := do
-  let home ← beamHome
+/-- Execute the CLI, retaining typed failures until the process boundary. -/
+def execute (args : List String) : CliM UInt32 := do
+  let installation ← Installation.current
   let opts ← parseCliOptions {} args
-  runCommand home opts
+  runCommand installation opts
+
+def main (args : List String) : IO UInt32 := run (execute args) (failureOutputForArgs args)
 
 end Beam.Cli
 

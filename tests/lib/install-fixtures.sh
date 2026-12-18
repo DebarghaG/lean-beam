@@ -11,6 +11,16 @@
 # shellcheck source=tests/lib/tmp-guards.sh
 . tests/lib/tmp-guards.sh
 
+beam_test_overlay_install_source() {
+  rsync -a \
+    --exclude='.git' \
+    --exclude='.lake/' \
+    --exclude='.beam/' \
+    --exclude='.worktrees/' \
+    --exclude='.codex-worktrees/' \
+    "$1"/ "$2"/
+}
+
 expect_owned_tmp_dir() {
   beam_test_expect_owned_tmp_dir "$1" beam-install
 }
@@ -104,20 +114,31 @@ beam_install_setup_mcp_cli_stubs() {
 } >> "$BEAM_TEST_MCP_STUB_LOG"
 if [ "${1:-}" = "mcp" ] && [ "${2:-}" = "add" ] && [ "${3:-}" = "lean-beam" ]; then
   mkdir -p "${CODEX_HOME:?}"
-  {
-    if [ -s "$CODEX_HOME/config.toml" ]; then
-      printf '\n'
-    fi
-    # Exercise a valid literal-quoted key so the installer cannot assume a bare key.
-    printf "[mcp_servers.'lean-beam']\n"
-    printf 'command = "%s"\n' "${5:?}"
-    printf 'supports_parallel_tool_calls = false\n'
-  } >> "$CODEX_HOME/config.toml"
+  python3 - "$CODEX_HOME/config.toml" "${5:?}" "${@:6}" <<'PY_CODEX'
+import json
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+cmd = sys.argv[2]
+args = sys.argv[3:]
+prefix = "\n" if path.exists() and path.stat().st_size > 0 else ""
+# Exercise a valid literal-quoted key so the installer cannot assume a bare key.
+lines = [
+    "[mcp_servers.'lean-beam']",
+    f"command = {json.dumps(cmd)}",
+]
+if args:
+    lines.append(f"args = {json.dumps(args)}")
+lines.append("supports_parallel_tool_calls = false")
+with path.open("a", encoding="utf-8") as f:
+    f.write(prefix + "\n".join(lines) + "\n")
+PY_CODEX
 fi
 exit 0
 SH
   cat > "$stub_bin/claude" <<'SH'
 #!/usr/bin/env bash
+set -euo pipefail
 {
   printf 'claude'
   for arg in "$@"; do
@@ -126,9 +147,42 @@ SH
   printf '|HOME=%s' "${HOME:-}"
   printf '\n'
 } >> "$BEAM_TEST_MCP_STUB_LOG"
+if [ "${1:-}" = "mcp" ]; then
+  if [ "${BEAM_TEST_FAIL_CLAUDE_MCP:-}" = "$2" ]; then
+    printf 'fixture Claude MCP %s failure\n' "$2" >&2
+    exit 73
+  fi
+  python3 - "$HOME/.claude.json" "$2" "${7:-}" "${@:8}" <<'PY_CLAUDE'
+import json
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+operation, command = sys.argv[2], sys.argv[3]
+args = sys.argv[4:]
+config = json.loads(path.read_text()) if path.exists() else {}
+servers = config.setdefault("mcpServers", {})
+if operation == "remove":
+    if "lean-beam" not in servers:
+        raise SystemExit("lean-beam is absent from user scope")
+    del servers["lean-beam"]
+elif operation == "add":
+    if "lean-beam" in servers:
+        raise SystemExit("lean-beam already exists in user scope")
+    servers["lean-beam"] = {"type": "stdio", "command": command, "args": args}
+else:
+    raise SystemExit(f"unexpected Claude MCP operation: {operation}")
+path.parent.mkdir(parents=True, exist_ok=True)
+path.write_text(json.dumps(config))
+PY_CLAUDE
+fi
 exit 0
 SH
-  chmod +x "$stub_bin/codex" "$stub_bin/claude"
+  cat > "$stub_bin/agy" <<'SH'
+#!/usr/bin/env bash
+printf 'agy must not be invoked\n' >> "$BEAM_TEST_MCP_STUB_LOG"
+exit 1
+SH
+  chmod +x "$stub_bin/codex" "$stub_bin/claude" "$stub_bin/agy"
 }
 
 beam_install_run_with_mcp_stubs() {
@@ -167,6 +221,7 @@ input_text = sys.argv[4]
 cmd = ["bash", "scripts/install-beam.sh", *sys.argv[5:]]
 env = os.environ.copy()
 env["HOME"] = install_home
+env["ELAN_HOME"] = os.path.join(install_home, ".elan")
 env["BEAM_INSTALL_ROOT"] = install_root
 
 master, slave = pty.openpty()

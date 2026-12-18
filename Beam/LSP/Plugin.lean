@@ -7,6 +7,7 @@ Author: Emilio J. Gallego Arias
 import Lean.Server.FileWorker.RequestHandling
 import Beam.LSP.DiagnosticsBarrier
 import Beam.LSP.Goals
+import Beam.LSP.ImportBasis
 import Beam.LSP.RunAt
 import Beam.LSP.Save
 import Beam.LSP.Todo
@@ -36,7 +37,7 @@ initialize
     Beam.LSP.RunAt.handleReleaseHandle
   registerLspRequestHandler Save.saveArtifactsMethod
     Save.SaveArtifactsParams
-    Save.SaveArtifactsResult
+    Save.SaveArtifactsCompletion
     Save.handleSaveArtifacts
   registerLspRequestHandler Save.saveReadinessMethod
     Save.SaveReadinessParams
@@ -46,5 +47,13 @@ initialize
     Lean.Lsp.WaitForDiagnosticsParams
     DiagnosticsBarrier.Result
     DiagnosticsBarrier.handle
+  registerLspRequestHandler ImportBasis.captureMethod
+    ImportBasis.CaptureParams
+    ImportBasis.CaptureResult
+    ImportBasis.handleCapture
+  registerLspRequestHandler ImportBasis.checkMethod
+    ImportBasis.CheckParams
+    ImportBasis.CheckResult
+    ImportBasis.handleCheck
 
 end Beam.LSP

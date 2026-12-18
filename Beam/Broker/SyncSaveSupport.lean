@@ -15,10 +15,13 @@ open Lean.Lsp
 
 namespace Beam.Broker
 
+def isIncompleteBarrierMessage (message : String) : Bool :=
+  message.contains "Failed to build module dependencies." ||
+    message.contains "error: target is out-of-date and needs to be rebuilt" ||
+    message.contains "Imports are out of date and should be rebuilt"
+
 def isIncompleteBarrierDiagnostic (diagnostic : Diagnostic) : Bool :=
-  diagnostic.message.contains "Failed to build module dependencies." ||
-    diagnostic.message.contains "error: target is out-of-date and needs to be rebuilt" ||
-    diagnostic.message.contains "Imports are out of date and should be rebuilt"
+  isIncompleteBarrierMessage diagnostic.message
 
 private def isFileWorkerSetupProgressRange (range : Range) : Bool :=
   range.start.line == 0 &&
@@ -68,6 +71,9 @@ def isLakeSetupFileProgressDiagnostic (diagnostic : Diagnostic) : Bool :=
 def isLakeSetupFileProgressStreamDiagnostic (diagnostic : StreamDiagnostic) : Bool :=
   isLakeSetupFileProgress diagnostic.severity? diagnostic.range diagnostic.message
 
+def isLakeSetupFileProgressSyncDiagnostic (diagnostic : SyncDiagnostic) : Bool :=
+  isLakeSetupFileProgress diagnostic.severity? diagnostic.range diagnostic.message
+
 def effectiveSyncDiagnosticSeverity (diagnostic : Diagnostic) :
     Option DiagnosticSeverity :=
   if isIncompleteBarrierDiagnostic diagnostic then
@@ -114,15 +120,6 @@ def streamDiagnosticOfDiagnostic
   completionBlocking := isIncompleteBarrierDiagnostic diagnostic
 }
 
-def streamDiagnosticsForReply
-    (root : System.FilePath)
-    (uri : DocumentUri)
-    (version : Nat)
-    (diagnosticScope : DiagnosticScope)
-    (diagnostics : Array Diagnostic) : Array StreamDiagnostic :=
-  (filterSyncDiagnostics diagnosticScope diagnostics).map fun diagnostic =>
-    streamDiagnosticOfDiagnostic root uri (some (Int.ofNat version)) diagnostic
-
 def syncErrorCount (diagnostics : Array Diagnostic) : Nat :=
   diagnostics.foldl (init := 0) fun count diagnostic =>
     if isSyncErrorDiagnostic diagnostic then
@@ -130,23 +127,35 @@ def syncErrorCount (diagnostics : Array Diagnostic) : Nat :=
     else
       count
 
+/-- One producer-classified diagnostic carried inside `SyncSaveReadiness`. -/
+structure SyncReadinessDiagnostic where
+  diagnostic : SyncDiagnostic
+  /-- Silent save-blocking errors stay in `items` and `blockingErrorCount` while excluded from visible counts. -/
+  silent : Bool := false
+  deriving Inhabited, BEq, Repr
+
 structure SyncSaveReadiness where
-  /-- Current backend diagnostics for reporting; `saveReady` remains the readiness authority. -/
+  /-- Original worker diagnostics (`collectCurrentDiagnostics`) for barrier/stale-import checks. -/
   currentDiagnostics : Array Diagnostic := #[]
+  /-- Unified producer-classified diagnostics (`stickyDiags` + snapshot `msgLog.unreported`). -/
+  diagnostics : Array SyncReadinessDiagnostic := #[]
   saveReady : Bool := true
   saveReadyReason : String := "ok"
   saveReadyMessage? : Option String := none
-  blockingDiagnostics : Array SyncBlockingDiagnostic := #[]
+  blockingEvidenceInferred : Bool := false
   blockingCommandMessages : Array SyncBlockingCommandMessage := #[]
   deriving Inhabited
 
-private def syncBlockingDiagnosticOfResult
-    (diagnostic : Beam.LSP.Save.SaveBlockingDiagnostic) : SyncBlockingDiagnostic := {
-  range := diagnostic.range
-  severity? := diagnostic.severity?
-  message := diagnostic.message
-  saveBlocking := diagnostic.saveBlocking
-  completionBlocking := diagnostic.completionBlocking
+private def syncReadinessDiagnosticOfResult
+    (diagnostic : Beam.LSP.Save.SaveDiagnostic) : SyncReadinessDiagnostic := {
+  diagnostic := {
+    range := diagnostic.range
+    severity? := diagnostic.severity?
+    message := diagnostic.message
+    saveBlocking := diagnostic.saveBlocking
+    completionBlocking := diagnostic.completionBlocking
+  }
+  silent := diagnostic.silent
 }
 
 private def syncBlockingCommandMessageOfResult
@@ -160,16 +169,17 @@ def syncSaveReadinessOfResult
     (result : Beam.LSP.Save.SaveReadinessResult) : SyncSaveReadiness :=
   {
     currentDiagnostics := result.currentDiagnostics
+    diagnostics := result.diagnostics.map syncReadinessDiagnosticOfResult
     saveReady := result.saveReady
     saveReadyReason := result.saveReadyReason
     saveReadyMessage? := result.saveReadyMessage?
-    blockingDiagnostics := result.blockingDiagnostics.map syncBlockingDiagnosticOfResult
+    blockingEvidenceInferred := result.blockingEvidenceInferred
     blockingCommandMessages := result.blockingCommandMessages.map syncBlockingCommandMessageOfResult
   }
 
-def syncBlockingDiagnosticOfDiagnostic
+def syncDiagnosticOfDiagnostic
     (saveBlocking completionBlocking : Bool)
-    (diagnostic : Diagnostic) : SyncBlockingDiagnostic := {
+    (diagnostic : Diagnostic) : SyncDiagnostic := {
   range := diagnostic.fullRange
   severity? := effectiveSyncDiagnosticSeverity diagnostic
   message := diagnostic.message
@@ -177,29 +187,55 @@ def syncBlockingDiagnosticOfDiagnostic
   completionBlocking
 }
 
-def completionBlockingDiagnostics (diagnostics : Array Diagnostic) : Array SyncBlockingDiagnostic :=
+def completionBlockingDiagnostics (diagnostics : Array Diagnostic) : Array SyncDiagnostic :=
   diagnostics.filterMap fun diagnostic =>
     if isIncompleteBarrierDiagnostic diagnostic then
-      some <| syncBlockingDiagnosticOfDiagnostic false true diagnostic
+      some <| syncDiagnosticOfDiagnostic false true diagnostic
     else
       none
 
-def saveBlockingFallbackDiagnostics (diagnostics : Array Diagnostic) : Array SyncBlockingDiagnostic :=
-  diagnostics.filterMap fun diagnostic =>
+def saveBlockingFallbackDiagnostics (diagnostics : Array Diagnostic) : Array SyncReadinessDiagnostic :=
+  (Beam.LSP.Lib.userVisibleDiagnostics diagnostics).filterMap fun diagnostic =>
     if isSyncErrorDiagnostic diagnostic then
-      some <| syncBlockingDiagnosticOfDiagnostic true false diagnostic
+      some { diagnostic := syncDiagnosticOfDiagnostic true false diagnostic, silent := false }
     else
       none
 
 def normalizeSyncSaveReadiness
-    (diagnostics : Array Diagnostic)
     (readiness : SyncSaveReadiness) : SyncSaveReadiness :=
   if readiness.saveReady ||
-      !readiness.blockingDiagnostics.isEmpty ||
+      readiness.diagnostics.any (·.diagnostic.saveBlocking) ||
       !readiness.blockingCommandMessages.isEmpty then
     readiness
   else
-    { readiness with blockingDiagnostics := saveBlockingFallbackDiagnostics diagnostics }
+    let isEffectiveError (entry : SyncReadinessDiagnostic) : Bool :=
+      entry.diagnostic.severity? == some .error ||
+        isIncompleteBarrierMessage entry.diagnostic.message
+    let hasError := readiness.diagnostics.any isEffectiveError
+    if hasError then
+      {
+        readiness with
+        diagnostics := readiness.diagnostics.map fun entry =>
+          if isEffectiveError entry then
+            { entry with diagnostic := {
+                entry.diagnostic with
+                severity? := some .error
+                saveBlocking := true
+              } }
+          else
+            entry
+        blockingEvidenceInferred := true
+      }
+    else
+      let fallback := saveBlockingFallbackDiagnostics readiness.currentDiagnostics
+      if fallback.isEmpty then
+        readiness
+      else
+        {
+          readiness with
+          diagnostics := readiness.diagnostics ++ fallback
+          blockingEvidenceInferred := true
+        }
 
 def diagnosticsIndicateIncompleteBarrier (diagnostics : Array Diagnostic) : Bool :=
   diagnostics.any isIncompleteBarrierDiagnostic
@@ -211,35 +247,12 @@ def incompleteBarrierProgress (progress? : Option SyncFileProgress := none) : Sy
 
 def syncBarrierIncompleteMessage
     (uri : DocumentUri)
-    (version : Nat)
-    (progress? : Option SyncFileProgress) : String :=
-  let progress := incompleteBarrierProgress progress?
-  s!"Lean diagnostics barrier did not complete for {uri} at version {version}; " ++
-    s!"fileProgress={toJson progress |>.compress}. An imported target may be stale or broken, " ++
-    s!"or the Lean worker may have exited. Run `lake build` or fix the upstream module first."
-
-def syncBarrierIncomplete?
-    (progress? : Option SyncFileProgress)
-    (diagnostics : Array Diagnostic := #[]) : Bool :=
-  if diagnosticsIndicateIncompleteBarrier diagnostics then
-    true
-  else
-    match progress? with
-    | some progress => !progress.done
-    | none => false
-
-def effectiveSyncBarrierProgress
-    (priorProgress? : Option SyncFileProgress)
-    (progress? : Option SyncFileProgress)
-    (diagnostics : Array Diagnostic) : Option SyncFileProgress :=
-  if diagnosticsIndicateIncompleteBarrier diagnostics then
-    some <| incompleteBarrierProgress (progress?.or priorProgress?)
-  else
-    match progress? with
-    | some progress =>
-        some progress
-    | none =>
-        some <| priorProgress?.getD {}
+    (version : Nat) : String :=
+  s!"Lean diagnostics barrier did not complete for {uri} at version {version}. " ++
+    "Follow recovery_plan in order; stop if a step fails. After refresh succeeds, inspect its " ++
+    "diagnostics and save readiness before continuing. If a save is unsupported or the barrier remains " ++
+    "incomplete, stop retrying and inspect upstream diagnostics and configuration. " ++
+    externalLakeBuildProcedure
 
 def leanSaveResult
     (spec : LeanSaveSpec)
@@ -254,6 +267,7 @@ def leanSaveResult
   oleanServer? := spec.oleanServerPath?.map (·.toString)
   oleanPrivate? := spec.oleanPrivatePath?.map (·.toString)
   ir? := spec.irPath?.map (·.toString)
+  irSig? := spec.irSigPath?.map (·.toString)
   bc? := spec.bcPath?.map (·.toString)
   sync
 }

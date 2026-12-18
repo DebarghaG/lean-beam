@@ -4,12 +4,139 @@ This project keeps a lightweight, reverse-chronological changelog. Dates use `YY
 
 ## Unreleased
 
-0.2.0 beta development is open. Add user-facing changes here as they land.
+### Changed
+
+- Expand the supported Lean release window to 4.34–4.38. Validate stable `v4.36.0` and
+  `v4.37.0` in CI and pin `v4.38.0-rc1` as the repository default toolchain.
+- Compact CLI/MCP profile spans with per-response thread numbers, optional nonempty tags,
+  and timings rounded at both endpoints to tenths of a millisecond
+  ([#432](https://github.com/leanprover/lean-beam/pull/432), @ejgallego).
+
+### Fixed
+
+- Retain significant speculative profiling spans across the visited trace forest instead of
+  filling the response from its first subtree. Shallow-first traversal and duration-ranked
+  ancestor closure preserve later costly work within bounded traversal and output budgets
+  ([#420](https://github.com/leanprover/lean-beam/pull/420), @ejgallego).
 
 ### Added
 
-- Optional Lean worker pools use the existing CLI/MCP requests and continuation handles.
-  Source edits and module saves transfer automatically into private worker workspaces.
+- Add the [Counterpoint worker pool](docs/WORKER_POOL.md) for running proof attempts in
+  parallel on Linux. Each client gets a private workspace by default. Clients working on
+  independent files can share a Lean server (@DebarghaG, @ben072292).
+- Antigravity (`agy`) skill installation, MCP registration (`--agy`, `--agy-mcp`,
+  `--agy-home`, `BEAM_AGY_HOME`), and `lean-beam doctor clients agy` inspection.
+  Registration updates `mcp_config.json` atomically, preserves user settings, refuses
+  disabled or conflicting entries, and previews changed keys before publishing the runtime.
+  Remove JSON comments and trailing commas or use `agy mcp add` to edit those configs.
+  Client Doctor can inspect JSONC configs with comments and trailing commas
+  ([#439](https://github.com/leanprover/lean-beam/pull/439), [#443](https://github.com/leanprover/lean-beam/pull/443), @ejgallego, @OreoLamp).
+- Add inclusive summaries and Lean trace labels to CLI/MCP speculative profiling results.
+  Summary entries group retained single-child paths and show an inner member only when it
+  retains at least half the outer duration, preserving each displayed span's own measurements,
+  distinguish collapsed and omitted spans, and keep unobserved phases absent
+  ([#416](https://github.com/leanprover/lean-beam/pull/416), @ejgallego).
+- Add opt-in re-elaboration profiling to speculative Lean probes on the CLI, LSP, and MCP surfaces.
+  Results include request-local wall time and bounded trace spans; spans may overlap or be partial
+  when Lean code overrides profiler options. Profiled handles require profiled continuations;
+  profiling `#guard_msgs` is unsupported. Timing covers synchronous execution and the final
+  registered snapshot-task graph, not tasks discarded by custom tactic backtracking
+  ([#258](https://github.com/leanprover/lean-beam/pull/258), @ejgallego).
+- `lean-beam-mcp --max-unfinished-requests N` sets the MCP ordinary execution-admission limit
+  (default 32, range 1–1024). Invalid values are rejected at startup
+  ([#396](https://github.com/leanprover/lean-beam/pull/396), @ejgallego).
+
+### Fixed
+
+- Omit an inner profile label when it repeats the outer entry's displayed text on CLI/MCP.
+  The inner span keeps its distinct index, tag and duration, including when clipped previews coincide
+  ([#419](https://github.com/leanprover/lean-beam/pull/419), @ejgallego).
+- Keep snapshot-bound requests and progress notifications compatible with the
+  `VersionedTextDocumentIdentifier` field rename proposed in
+  [Lean #16237](https://github.com/leanprover/lean4/pull/16237), without changing the supported release window.
+- `save` refusals that suggest `lake build` (`saveUnsupportedSetup`, `saveTraceStale`) and the
+  deferred-compilation readiness message in `sync` now say to stop the CLI owner or drop the MCP
+  workspace and confirm cleanup before building, then start a fresh session. Building while the session was live left dependencies marked as needing a save,
+  so every later sync of an importer failed with a recovery plan that could not be followed
+  ([#415](https://github.com/leanprover/lean-beam/pull/415), @ejgallego).
+- Broker results exceeding the 16 MiB frame limit now return `internalError` with
+  `operation_may_have_completed: true` when the error reply fits. The shared Lean session
+  remains usable after the rejected result, and recovery replies preserve request correlation
+  ([#414](https://github.com/leanprover/lean-beam/pull/414), @ejgallego).
+- When the selected Lean compiler has no Beam runtime, setup guidance identifies the compiler
+  and bound installation. Reinstall commands retain every target from the confirmed current
+  standalone generation; older or unconfirmed generations get manual guidance. Unsupported
+  official targets now point to a compatible Beam revision while preserving the project's
+  `lean-toolchain` and dependency pins
+  ([#409](https://github.com/leanprover/lean-beam/pull/409), @ejgallego).
+- `sync` and `refresh` now return `internalError` when a diagnostic burst exhausts pending
+  delivery capacity between complete output frames, rather than losing the terminal response.
+  Recovery replies observe daemon shutdown; existing delivery budgets remain unchanged
+  ([#412](https://github.com/leanprover/lean-beam/pull/412), @ejgallego).
+- `lean-beam doctor` explains when a project's Lean compiler exists but its Beam runtime is
+  missing, including Lean source checkouts that select a local stage1 build. It prints a text
+  report by default or one structured response with `--json`, instead of mixing JSON with a
+  duplicate human explanation
+  ([#397](https://github.com/leanprover/lean-beam/pull/397), @ejgallego).
+- `lean-beam doctor clients` no longer reports disabled integrations, or definitions that become
+  valid only after merging configuration layers, as checked. Unsupported conversions, incomplete
+  layers, and unresolved policy are reported as unverified
+  ([#391](https://github.com/leanprover/lean-beam/pull/391), @ejgallego).
+- Clarify that installer skill and MCP setup summaries describe only actions performed during
+  the current run, so skipped registration does not imply that existing client setup is absent
+  ([#394](https://github.com/leanprover/lean-beam/pull/394), @ejgallego).
+- `references` now waits for Lean to finish the requested document version, so a query right after
+  `update` reports that version's references instead of `[]` or locations from the previous text
+  ([#399](https://github.com/leanprover/lean-beam/pull/399), @ejgallego).
+- Tactic probes that hit `maxRecDepth` or `maxHeartbeats` now return `success: false` with the
+  original proof state and the limit diagnostic, instead of an `internalError` transport failure
+  ([#393](https://github.com/leanprover/lean-beam/pull/393), @ejgallego).
+- Cancelled MCP calls that never settle can no longer lock out recovery. `lean_drop_workspace`
+  and `beam_version`, `beam_stats`, and `ping` fall back to small fixed admission and output
+  reserves when the ordinary pool is full, with separate reserves so queued drops cannot starve
+  observation. At most `N + 4` requests are admitted at once
+  ([#396](https://github.com/leanprover/lean-beam/pull/396), @ejgallego).
+- A client-cancelled MCP call no longer blocks `lean_drop_workspace`. Before, if the cancelled
+  call never observed cancellation (for example a looping `#eval` probe), the drop never ran and
+  every later tool call queued behind it. Now the drop evicts the workspace and its backend
+  shutdown stops the abandoned call. `beam_version` and `beam_stats` no longer wait behind a
+  workspace drop. Uncancelled earlier calls still finish before the drop runs
+  ([#392](https://github.com/leanprover/lean-beam/pull/392), @ejgallego).
+
+## 0.2.0 - 2026-10-27
+
+Beam remains experimental beta software. This release targets Linux and macOS; Windows remains
+experimental and is not an official elan-bundled release target.
+
+Before upgrading, stop existing CLI owners and MCP servers and confirm their cleanup. Install the
+new runtime with every project target you want to retain, then restart clients. Changing a launcher
+does not retarget a running owner. See [setup and recovery](docs/SETUP.md#before-an-upgrade).
+
+### Added
+
+- Run tactics at unfilled `sorry`, `_`, and `?x` terms using their expected type and local context,
+  alongside the existing tactic/command basis selection. A speculative success does not validate
+  replacement of an entire declaration
+  ([#384](https://github.com/leanprover/lean-beam/pull/384)).
+- Inspect a whole file with `todo`, or narrow it to a range. Worklist items carry their goals and
+  expose `run_at_position` only when that position selects the reported goals. Completed tactic
+  steps and filled holes do not produce unfinished-proof items. Code actions still require an
+  explicit range ([#377](https://github.com/leanprover/lean-beam/pull/377)).
+- Inspect local agent setup with `lean-beam doctor clients` for Codex, Claude Code, Pi, OpenCode,
+  and Mistral Vibe. This reads configuration and skill locations without starting clients or
+  claiming that registered MCP tools are running
+  ([#272](https://github.com/leanprover/lean-beam/pull/272)).
+- Support Lean 4.34–4.36, with exact validated SDKs 4.34.1, 4.35.0, and 4.36.0-rc1.
+  The repository defaults to 4.36.0-rc1; compatible patch/RC variants qualify locally.
+- Qualify dated Lean nightlies with the same native distribution test used by release SDKs,
+  retaining compiler identity, test outcome, and native runtime diagnostics in CI
+  ([#265](https://github.com/leanprover/lean-beam/pull/265), @ejgallego).
+- Build and install `lean-beam` for an explicitly selected native Lean installation, with a
+  relocatable bundled runtime, installed provenance, and session invalidation on payload changes.
+  The native distribution includes the CLI, MCP server, daemon, and LSP plugin. Project-loading
+  Lake helpers retain subprocess ownership through cancellation and cleanup; workspace reuse
+  admission does not hold the server-wide runtime lock
+  ([#262](https://github.com/leanprover/lean-beam/pull/262), @ejgallego).
 - Additive retained-handle MCP tools advertise `destructiveHint = false`, while workspace eviction
   and document close advertise `idempotentHint = true` without being classified as read-only.
 - Ten additional observational MCP tools advertise the read-only hint, covering server inspection,
@@ -18,23 +145,76 @@ This project keeps a lightweight, reverse-chronological changelog. Dates use `YY
 - Confidential feedback report cards omit project-derived debug context and caller-supplied
   request, response, and evidence payloads from CLI, MCP, and bundle output
   ([#220](https://github.com/leanprover/lean-beam/pull/220), @ejgallego).
-- `lean-beam prune` previews obsolete installed runtime snapshots; `--apply` removes them, and
-  `--bundles` also selects stale or incomplete installed bundle-cache entries.
+- `lean-beam prune` previews obsolete installed runtimes; `--apply` removes only validated,
+  owned entries. Unsupported older manifest schemas require explicit operator retirement.
 - Installed runtime identities report whether the running CLI or MCP process still belongs to the
   current runtime selected by the installer and expose invalid installed state without
   misclassifying it as a source checkout.
 - Canonical Lean RC and patch toolchains from declared compatible release lines can now build
   exact-fingerprint bundles that pass a local plugin qualification probe before use.
-- Validated Lean `v4.34.0-rc1` support.
-- Validated Lean `v4.33.0` support and made it the repository's default Lean toolchain.
-- Validated Lean `v4.32.0` support and made it the repository's default Lean toolchain
-  ([#219](https://github.com/leanprover/lean-beam/pull/219), @ejgallego).
 - Mistral Vibe skill installation and MCP registration support through `--vibe`, `--vibe-mcp`,
   `--vibe-home`, and `VIBE_HOME`
   ([#213](https://github.com/leanprover/lean-beam/pull/213), @archiebrowne).
 
 ### Changed
 
+- CLI JSON and MCP structured results now share snake_case names for Beam-owned result and
+  error-data fields, including `proof_state`, `run_at_position`, `blocking_error_count`, and
+  `recovery_plan`. Opaque continuation handles, standard Lean/LSP objects, and evidence payloads
+  retain their original field names. Evidence wrappers use snake_case, including `original_data`,
+  `observed_response`, and `operation_response`. Error codes and reason values are unchanged
+  ([#373](https://github.com/leanprover/lean-beam/pull/373)).
+- Retire Lean 4.33 support and raise the supported window to 4.34–4.36. Lean 4.33 can miss
+  module-generation write failures before Beam copies the output; the validated minimum 4.34.1
+  checks stream failure after close. Compatible release-line admission starts at 4.34; the oldest
+  exact validated SDK and multi-toolchain fixtures use 4.34.1. Projects on 4.33 must upgrade or
+  use an earlier Beam checkout.
+- Document reads and probes reject paths outside the selected workspace with `invalidParams`,
+  including parent traversal and escaping symlinks. Normal dependency imports and hover/definition
+  navigation from an in-workspace document remain available. Opening an external dependency as a
+  document for `run-at`, goals or diagnostics requires selecting a workspace containing that file;
+  restarting the same server does not change this boundary. Refresh validates and reads saved source
+  before reopening, preserving the tracked document on read failure and respecting newer accepted reads.
+- Close-save reserves its accepted document through checkpointing and closure. During preparation,
+  competing document operations fail with `contentModified` / `documentClosing`; invalidated delayed
+  requests use `documentAdmissionExpired`. Callers coordinate retries after the closing request
+  finishes. Private preparation failures preserve a healthy backend and its documents and
+  continuation handles. Caller cancellation waits for private serialization or trace preparation
+  to finish so acknowledged private files can be removed; true channel loss can still retain them.
+  Uncertain artifact-request or final-close delivery can retire the captured owner. The broker
+  alone publishes canonical checkpoints after preparation and final document/cancellation checks.
+- Shrink the installed `lean-beam` skill from about 32 KB to under 10 KB by stating each workflow
+  rule once. Installation, session internals, recovery, and feedback details move to the new
+  `references/setup-and-recovery.md` and `references/feedback.md`. MCP tool descriptions drop
+  per-tool progress and source-edit boilerplate (about 12k to under 4k characters); the server
+  instructions, now also returned by legacy `initialize`, state those rules once. Fast checks
+  enforce both budgets.
+- Save finalization now checks the exact accepted document before marking or closing it.
+  A refused close-save reports `contentModified` with reason `savedDocumentChanged`, the
+  committed checkpoint in `error.data.saved`, and `closed: false`; any replacement is left intact.
+  Other failures after checkpoint commit preserve their error code and message, but move any
+  original error data beneath `error.data.original_data` alongside `saved`. Clients reading those
+  original fields must use that nested path for these finalization failures. The original evidence
+  retains its field names inside `original_data`
+  ([#309](https://github.com/leanprover/lean-beam/pull/309)).
+- Remove the standalone installer's persistent construction cache under
+  `BEAM_INSTALL_ROOT/state/install-bundles`, which grew by roughly 300 MB per target for every
+  source change and had no cleanup command. Each install now builds its targets in a temporary
+  directory inside staging; Lake's artifact cache keeps rebuilds of unchanged targets fast. An
+  existing `state/` directory is no longer used and can be deleted.
+- Document CLI/MCP launch for Beam bundled with Lean alongside checkout installation.
+  Clarify complete installer target selections, make installed skill links portable, and correct
+  the documented construction-cache and session descriptor schema versions
+  ([#266](https://github.com/leanprover/lean-beam/pull/266), @ejgallego).
+- Publish standalone installations with complete, qualified target runtimes and a hashed membership
+  record. Reinstallation preserves existing generation manifests instead of rewriting their provenance
+  ([#262](https://github.com/leanprover/lean-beam/pull/262), @ejgallego).
+- Workspace statistics expose `session` and `metrics` directly, and `open-files` exposes
+  `session.files`. Remove the former `sessions.lean` and `byBackend.lean` wrappers.
+  Stats session details no longer repeat the enclosing workspace identity and root.
+- `lean-beam doctor` reports session and recovery diagnostics before inspecting Lean setup.
+  An explicit root can be inspected after Lean project markers disappear; setup failures still
+  produce a nonzero exit status.
 - Clarify zero-based `run-at` coordinates and how tactic positions select before/after proof states,
   with guidance for probing tactic replacements
   ([#253](https://github.com/leanprover/lean-beam/pull/253), @ejgallego).
@@ -73,10 +253,11 @@ This project keeps a lightweight, reverse-chronological changelog. Dates use `YY
   boolean diagnostic arguments and CLI `+full` flag have been removed, with `+all-diagnostics` as
   the explicit wrapper spelling.
 - Sync results now report one canonical path/version with `diagnostics.counts`, optional
-  `diagnostics.items`, and readiness whose `blockingErrorCount` is explicitly distinct from raw
-  diagnostic counts. Save and close-save embed that same result. MCP exposes snake_case equivalents
-  and reserves final `document_progress` for sync/refresh/save/close-save rather than attaching file
-  progress to unrelated results such as `lean_run_at`.
+  `diagnostics.items`, and readiness whose `blocking_error_count` is explicitly distinct from raw
+  diagnostic counts. Save and close-save embed that same result. CLI and MCP results can include
+  `document_progress`, including on probes, navigation, and handle operations. This metadata can
+  contain initial values, reuse earlier progress, or reflect barrier completion; it may be partial
+  and does not establish save readiness or operation success.
 - Silent Lean editor messages, including decorative `Goals accomplished!` output, are filtered at
   reception and no longer enter Beam diagnostic streams, result counts/items, todo output, or
   speculative execution messages.
@@ -95,22 +276,54 @@ This project keeps a lightweight, reverse-chronological changelog. Dates use `YY
   accepts obsolete bare response objects on the streamed endpoint.
 - The exact-validation registry and CLI command are now named `validated-lean-toolchains` and
   `validated-toolchains`; `--all-validated` prebuilds that finite exact matrix.
-- `lean-beam open-files` now reports tracked-document state through `diskStatus`, `checkpointed`, and
-  `fileProgress`. It no longer emits redundant `saved`, obsolete `savedOlean`, or the partial
-  `saveEligible`, `saveReason`, `saveModule`, and `saveDetail` preflight fields; `lean-beam save`
-  remains the authoritative save eligibility check.
+- `lean-beam open-files` reports `disk_status`, `checkpointed`, and document progress under
+  `session.files`. A checkpoint marker does not revalidate dependencies; `save` remains the
+  authoritative checkpoint-eligibility check.
 - Lean MCP tool descriptions now state the source-file invariant: Beam reads saved `.lean` source
   but never applies source edits. Speculative tools do not persist source, save commands write build
   artifacts only, and code-action edits are returned for clients to apply.
-- Install manifest schema 3 names immutable creation-time toolchain provenance explicitly and lists
-  only required staged artifacts; schema-2 runtimes remain readable for identity and safe cleanup but
-  are not reused by reinstall.
+- Standalone installation manifests use schema 4; native toolchain bundles use schema 3.
+  Installation membership and creation-time provenance are explicit. Older standalone manifests
+  and session descriptors may require manual retirement; follow the upgrade and recovery guide.
 
 ### Fixed
 
+- Retain explicit worker-exit failures and reopen saved source on a fresh update, sync, save, or
+  close-save request under normal admission, without automatically replaying a failed request.
+  Idle worker-death detection still depends on the Lean server; see
+  [worker errors and document recovery](docs/SYNC_AND_DIAGNOSTICS.md#worker-errors-and-document-recovery).
+
+- Check private ILean, generated-C, and copied module-artifact flushes before successful save
+  completion, so buffered write errors cannot publish a successful checkpoint. This does not
+  promise power-loss durability ([#381](https://github.com/leanprover/lean-beam/pull/381)).
+- Preserve a selected local Elan alias as the target even when its compiler is unavailable.
+  A broken alias fails instead of falling through to a different installed release.
+- Preserve both helper-operation and cleanup failures, and distinguish acknowledged shutdown
+  from confirmed producer cleanup. Owner-loss recovery remains explicit and generation-bound.
+- Preserve request outcome details in CLI failure reports. Lost replies explain that the operation
+  may have completed; failed live stderr output retains the actual response and checkpoint receipts.
+  Failed final JSON writes do not append a replacement reply. Worker failures carry recovery hints
+  specific to the helper, backend, or file worker
+  ([#361](https://github.com/leanprover/lean-beam/pull/361), @ejgallego).
+- Parse tactic `runAt` text and handle continuations as a tactic sequence, as in the body of a
+  `by` block. Previously the text was one tactic with no indentation reference, so `simp⏎exact h`
+  and `simp; exact h` failed with `expected end of input`, and a line break could not end a
+  tactic's arguments: `intro a⏎omega` succeeded by introducing a hypothesis named `omega` without
+  running `omega`. A line at the first tactic's column now starts a new tactic; a more indented
+  line still continues the previous one.
+- Sync and save accept Lean's normalized CRLF document text while preserving saved-byte versions
+  and Lake fingerprints. Completed elaboration snapshots remain authoritative when busy progress
+  notifications arrive late
+  ([#268](https://github.com/leanprover/lean-beam/pull/268), @ejgallego).
+- Saves reject deferred compilation before changing artifacts or the Lake trace, including
+  declaration-scoped `compiler.postponeCompile`, and report the unsupported readiness reason
+  ([#263](https://github.com/leanprover/lean-beam/pull/263), @ejgallego).
+- Module saves publish IR signature companions and write the matching Lake
+  dependency trace across supported toolchains so a subsequent build reuses the saved artifacts
+  ([#263](https://github.com/leanprover/lean-beam/pull/263), @ejgallego).
 - Backend handshake and worker-exit failures now include a bounded stderr tail. Feedback report
-  cards show the complete source commit and runtime payload, and reusing an installed runtime
-  refreshes its source commit so reports identify the checkout that performed the install
+  cards show the complete source commit and runtime payload. Reusing an installed generation
+  preserves its original provenance
   ([#242](https://github.com/leanprover/lean-beam/pull/242), @ejgallego).
 - MCP `lean_run_at` and `lean_todo` again advertise the read-only hint used by approval- and
   concurrency-aware clients. Codex MCP registration also enables parallel tool calls so independent
@@ -126,13 +339,11 @@ This project keeps a lightweight, reverse-chronological changelog. Dates use `YY
 - Reinstalling an existing content-addressed runtime now validates its owned install marker, typed
   manifest, required artifacts, executable commands, and payload contents instead of silently
   reusing corrupted installed state, and failed validation releases the installer lock.
-- Bundle readiness and installed-cache pruning now require regular, non-symlinked runtime artifacts
-  instead of accepting any existing filesystem entry at an artifact path.
 - Install and prune control-file reads now reject non-regular or symlinked paths, and a failed lock
   owner-PID write removes the lock directory acquired by that process.
-- `lean-beam serve` now exits cleanly and promptly after `SIGINT`.
-- `save` and `close-save` now stage and commit complete artifact sets, preserving prior
-  outputs on reported failure or cancellation and preventing same-worker saves from mixing files
+- `SIGINT` initiates owned cleanup of `lean-beam serve`; cleanup has no hard latency guarantee.
+- `save` and `close-save` prepare complete artifact sets before canonical publication, preserving
+  prior canonical outputs when preparation fails or is cancelled and isolating concurrent attempts
   ([#217](https://github.com/leanprover/lean-beam/pull/217), @ejgallego).
 - `save` and `close-save` now invalidate prior Lake trace metadata before publishing
   artifacts and replace the new trace atomically, preventing prior metadata from describing newly
@@ -144,12 +355,28 @@ This project keeps a lightweight, reverse-chronological changelog. Dates use `YY
 - Save-readiness decoding now rejects incomplete response envelopes instead of inferring that a
   document is ready to save
   ([#214](https://github.com/leanprover/lean-beam/pull/214), @ejgallego).
-- `lean-beam-mcp --self-check` now waits long enough for valid first-use local bundle builds and
-  documents the `LEAN_BEAM_MCP_SELF_CHECK_TIMEOUT_MS` override
-  ([#208](https://github.com/leanprover/lean-beam/pull/208), @ejgallego).
+
+### Removed
+
+- Remove `lean-beam-mcp --self-check`. Verify the configured MCP client with a normal `lean_sync`
+  call; installed and native stdio smoke tests run through the external test harness.
+- Move Rocq goal probes, agent skill, and `coq-lsp` setup to the independent `rocq-beam` project.
+  Lean Beam no longer accepts Rocq broker requests, `serve rocq`, or `--rocq-skill`.
+- Remove the redundant backend selector from broker requests and continuation handles. CLI commands
+  `serve`, `doctor`, and `validated-toolchains` no longer accept a trailing `lean` argument. Lean goals reject
+  the former Rocq-only `text`, `compact`, and `ppFormat` options.
+- Require complete Lean configuration in CLI session descriptors and reject undeclared descriptor
+  and workspace-binding fields.
 
 ### Documentation
 
+- Rework the setup path around installation, matching agent skills, connection checks, and
+  confirmed recovery. CLI communication uses local IPv4 loopback TCP; MCP stdio uses child pipes.
+  Lean runs with the actual owner/server's OS permissions, not an attaching client's sandbox
+  ([#380](https://github.com/leanprover/lean-beam/pull/380)).
+- State the non-adversarial development contract and the distinction between speculative
+  results, checkpoint readiness, ordinary batch builds, and independent proof confirmation.
+  Independent confirmation follows the documented Lean comparator guidance.
 - Clarify that zero-build saves are development checkpoints for the inner loop, make clean CI the
   preferred final batch validation, and use one clean local build when no clean CI result is
   available

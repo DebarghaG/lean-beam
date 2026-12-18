@@ -5,6 +5,7 @@ Author: Emilio J. Gallego Arias
 -/
 
 import Lean
+import Beam.JsonPretty
 import Beam.Mcp.Json
 import Beam.Mcp.Projection
 import Beam.Version
@@ -57,6 +58,16 @@ def invalidParams (message : String) : RpcError :=
 
 def internalError (message : String) : RpcError :=
   { code := -32603, message }
+
+def outputLimit : RpcError :=
+  {
+    code := -32023
+    message := "MCP output is incomplete; the operation may have completed"
+    data? := some <| Json.mkObj [("operation_may_have_completed", toJson true)]
+  }
+
+def serverBusy : RpcError :=
+  { code := -32024, message := "MCP server is busy; this request did not execute" }
 
 def unsupportedProtocolVersion (requested : String) : RpcError :=
   {
@@ -426,7 +437,7 @@ instance : ToJson ToolStatusState where
   toJson state := toJson state.key
 
 structure ToolStatus where
-  requestId : Json
+  requestId : RequestId
   tool : String
   state : ToolStatusState
   message : String
@@ -437,7 +448,7 @@ instance : ToJson ToolStatus where
   toJson status :=
     Json.mkObj <|
       [
-        ("requestId", status.requestId),
+        ("requestId", status.requestId.json),
         ("tool", toJson status.tool),
         ("state", toJson status.state),
         ("message", toJson status.message)
@@ -497,7 +508,8 @@ def initializeResult : Json :=
         ("listChanged", toJson false)
       ])
     ]),
-    ("serverInfo", serverInfoJson)
+    ("serverInfo", serverInfoJson),
+    ("instructions", toJson serverInstructions)
   ]
 
 private def publicCacheResult (result : Json) : Json :=
@@ -513,8 +525,7 @@ def discoverResult : Json :=
         ("listChanged", toJson false)
       ])
     ]),
-    ("instructions", toJson
-      "Use an explicit local workspace descriptor on every workspace-bound Beam tool call.")
+    ("instructions", toJson serverInstructions)
   ]
 
 def toolDescriptorJson (desc : ToolDescriptor) : Json :=
@@ -527,13 +538,19 @@ def toolDescriptorJson (desc : ToolDescriptor) : Json :=
       | some annotations => [("annotations", annotations)]
       | none => []
 
-def toolsListResult : Json :=
+def toolsListResultFor (toolset : Toolset) : Json :=
   Json.mkObj [
-    ("tools", toJson <| toolDescriptors.map toolDescriptorJson)
+    ("tools", toJson <| (toolDescriptorsFor toolset).map toolDescriptorJson)
   ]
 
+def toolsListResult : Json :=
+  toolsListResultFor .full
+
+def modernToolsListResultFor (toolset : Toolset) : Json :=
+  publicCacheResult (toolsListResultFor toolset)
+
 def modernToolsListResult : Json :=
-  publicCacheResult toolsListResult
+  modernToolsListResultFor .full
 
 structure CallToolParams where
   name : ToolName
@@ -606,22 +623,36 @@ private def textContent (text : String) : Json :=
 
 def callToolResult (structured : Json) (isError : Bool := false) : Json :=
   Json.mkObj [
-    ("content", Json.arr #[textContent structured.compress]),
+    ("content", Json.arr #[textContent <| Beam.orderedJsonCompact structured]),
     ("structuredContent", structured),
     ("isError", toJson isError)
   ]
 
-def toolErrorJson (err : ToolError) : Json :=
-  Json.mkObj <|
-    [
-      ("code", toJson err.code),
-      ("message", toJson err.message)
-    ] ++
-    match err.data? with
-    | some data => [("data", data)]
-    | none => []
+def toolErrorJson (err : Beam.Output.OutputError) : Json :=
+  err.json
 
-def callToolErrorResult (err : ToolError) : Json :=
+def callToolErrorResult (err : Beam.Output.OutputError) : Json :=
   callToolResult (toolErrorJson err) (isError := true)
 
 end Beam.Mcp
+
+namespace Beam.Mcp.Server
+
+inductive LegacyProtocolPhase where
+  | awaitingInitialized
+  | ready
+  deriving BEq, Repr
+
+structure LegacyProtocolState where
+  phase : LegacyProtocolPhase := .awaitingInitialized
+  logLevel : LogLevel := .debug
+  deriving Repr
+
+inductive ProtocolState where
+  | undecided
+  | legacy (state : LegacyProtocolState)
+  | modern
+  deriving Repr
+
+
+end Beam.Mcp.Server

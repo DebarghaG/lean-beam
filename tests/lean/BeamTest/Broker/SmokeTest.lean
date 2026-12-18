@@ -4,6 +4,8 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
 
+import Beam.Broker.Errors
+import Beam.Broker.SyncResult
 import BeamTest.Broker.SmokeUtil
 import BeamTest.Broker.JsonAssert
 import BeamTest.Fixtures.TodoFixture
@@ -120,6 +122,15 @@ private def runUpdateSmoke
   expectErrCode staleRunAtResp "contentModified"
   expectVersionMismatchData "stale run_at" staleRunAtResp first.version changed.version
 
+  IO.FS.writeFile path "def updateSmokeVal : Nat := 3\n"
+  let observedChange ← runClient endpoint {
+    payload := .hover { path := relPath, version := changed.version, line := 0, character := 0 }
+  }
+  expectErrCode observedChange "contentModified"
+  expectVersionMismatchData "observed disk change" observedChange changed.version (changed.version + 1)
+  let some error := observedChange.error? | throw <| IO.userError "disk change lost its error"
+  expectStringContains "observed disk change wording" error.message "source changed on disk"
+
 private def runSyncSmoke
     (endpoint : Beam.Broker.Endpoint) : IO Unit := do
   let syncRequestId := some "smoke-sync"
@@ -191,14 +202,14 @@ private def runErrorOnlySyncSmoke
   if errorRes.readiness.blockingErrorCount == 0 then
     throw <| IO.userError
       s!"expected error-only sync_file blockingErrorCount > 0, got {(toJson errorRes).compress}"
-  if errorRes.readiness.blockingDiagnostics.isEmpty &&
+  let errorSaveBlockers := errorRes.diagnostics.items.filter (·.saveBlocking)
+  if errorSaveBlockers.isEmpty &&
       errorRes.readiness.blockingMessages.isEmpty then
     throw <| IO.userError
       s!"expected error-only sync_file to include save-blocking evidence, got {(toJson errorRes).compress}"
-  unless errorRes.readiness.blockingDiagnostics.all (·.saveBlocking) &&
-      errorRes.readiness.blockingMessages.all (·.saveBlocking) do
+  unless errorRes.readiness.blockingMessages.all (·.saveBlocking) do
     throw <| IO.userError
-      s!"expected error-only sync_file blocking evidence to be flagged saveBlocking, got {(toJson errorRes).compress}"
+      s!"expected error-only sync_file blocking messages to be flagged saveBlocking, got {(toJson errorRes).compress}"
   if errorRes.readiness.reason != "documentErrors" then
     throw <| IO.userError
       s!"expected error-only sync_file readiness reason = documentErrors, got {(toJson errorRes).compress}"
@@ -212,6 +223,84 @@ private def runErrorOnlySyncSmoke
     throw <| IO.userError s!"expected error-only sync_file to stream only errors by default, got {(toJson errorDiagnostics).compress}"
   unless errorDiagnostics.all (fun diagnostic => diagnostic.path == errorRel) do
     throw <| IO.userError s!"expected error-only sync_file paths to match {errorRel}, got {(toJson errorDiagnostics).compress}"
+
+private def runBoundedDiagnosticsSyncSmoke
+    (endpoint : Beam.Broker.Endpoint)
+    (root : System.FilePath) : IO Unit := do
+  let dir := root / ".tmp" / s!"beam-bounded-diag-smoke-{← IO.monoNanosNow}"
+  IO.FS.createDirAll dir
+  let path := dir / "BoundedDiagSmoke.lean"
+  let relPath := Beam.pathRelativeToRootOrSelf root path
+  try
+    let pad180 := String.ofList (List.replicate 180 'a')
+    let mut lines : Array String := #["def final_goal_marker : Nat := 0"]
+    for i in [:35] do
+      lines := lines.push s!"def warn_{i} (unused_w{i}_{pad180} : Nat) : Nat := 0"
+    lines := lines.push "set_option linter.unusedVariables false in"
+    lines := lines.push "theorem huge_err"
+    for i in [:25] do
+      lines := lines.push s!"    (p{i}_{pad180} : Nat)"
+    lines := lines.push "    : final_goal_marker = 42 := by"
+    lines := lines.push "  skip"
+    IO.FS.writeFile path (String.intercalate "\n" lines.toList ++ "\n")
+
+    let allResp ← runClient endpoint {
+      payload := .syncFile { path := relPath, diagnostics? := some .all }
+    }
+    let allRes ← requireSyncFileResult "bounded diagnostics=all sync_file" (← expectOk allResp)
+    let allPublicBytes :=
+      (Json.arr (allRes.diagnostics.items.map Beam.Broker.syncDiagnosticPublicJson)).compress.utf8ByteSize
+    require "bounded sync_file keeps public diagnostics.items <= 16 KiB"
+      (allPublicBytes <= Beam.Broker.syncMaxDiagnosticBytes)
+    require "bounded sync_file reports complete counts and positive omitted"
+      (allRes.diagnostics.counts.error == 1 &&
+        allRes.diagnostics.counts.warning == 35 &&
+        allRes.diagnostics.omitted > 0 &&
+        !allRes.readiness.saveReady &&
+        allRes.readiness.blockingErrorCount == 1)
+    let some blocker := allRes.diagnostics.items.find? (·.saveBlocking)
+      | throw <| IO.userError "bounded sync_file lost the save-blocking error"
+    require "bounded sync_file truncates oversized blocker to <= 2 KiB preserving head and tail"
+      (blocker.truncated &&
+        (Json.str blocker.message).compress.utf8ByteSize <= Beam.Broker.syncMaxDiagnosticMessageBytes &&
+        blocker.message.startsWith "unsolved goals\n" &&
+        blocker.message.contains "\n… [truncated] …\n" &&
+        blocker.message.endsWith "⊢ final_goal_marker = 42")
+
+    let refreshResp ← runClient endpoint {
+      payload := .refreshFile { path := relPath, diagnostics? := some .all }
+    }
+    let refreshRes ← requireSyncFileResult "bounded diagnostics=all refresh_file" (← expectOk refreshResp)
+    let refreshPublicBytes :=
+      (Json.arr (refreshRes.diagnostics.items.map Beam.Broker.syncDiagnosticPublicJson)).compress.utf8ByteSize
+    require "bounded refresh_file matches sync_file bounds, counts, and truncated blocker"
+      (refreshPublicBytes <= Beam.Broker.syncMaxDiagnosticBytes &&
+        refreshRes.diagnostics.counts.error == 1 &&
+        refreshRes.diagnostics.counts.warning == 35 &&
+        refreshRes.diagnostics.omitted > 0 &&
+        refreshRes.diagnostics.items.size + refreshRes.diagnostics.omitted == 36 &&
+        refreshRes.diagnostics.items.any fun d =>
+          d.saveBlocking && d.truncated && d.message.endsWith "⊢ final_goal_marker = 42")
+
+    let errorsResp ← runClient endpoint {
+      payload := .syncFile { path := relPath }
+    }
+    let errorsRes ← requireSyncFileResult "bounded default sync_file" (← expectOk errorsResp)
+    require "bounded default diagnostics=errors keeps truncated blocker with omitted=0 and full warning count"
+      (errorsRes.diagnostics.items.size == 1 &&
+        errorsRes.diagnostics.omitted == 0 &&
+        errorsRes.diagnostics.counts.warning == 35 &&
+        errorsRes.diagnostics.counts.error == 1 &&
+        errorsRes.diagnostics.items[0]?.map (·.truncated) == some true)
+  finally
+    try
+      discard <| runClient endpoint { payload := .close { path := relPath } }
+    catch _ =>
+      pure ()
+    try
+      IO.FS.removeDirAll dir
+    catch _ =>
+      pure ()
 
 private def runInteractiveOnlyDiagnosticSmoke
     (endpoint : Beam.Broker.Endpoint) : IO Unit := do
@@ -239,10 +328,10 @@ private def runInteractiveOnlyDiagnosticSmoke
   if res.readiness.blockingErrorCount == 0 then
     throw <| IO.userError
       s!"expected interactive-only diagnostic readiness to be blocked, got {(toJson res).compress}"
-  if res.readiness.blockingDiagnostics.isEmpty ||
-      res.readiness.blockingMessages.isEmpty then
+  if !(res.diagnostics.items.any (·.saveBlocking)) ||
+      !res.readiness.blockingMessages.isEmpty then
     throw <| IO.userError
-      s!"expected interactive-only diagnostic result to include Lean-side blocking evidence, got {(toJson res).compress}"
+      s!"expected interactive-only diagnostic result to include located evidence without command-message copies, got {(toJson res).compress}"
   let some lastProgress := progress.back?
     | throw <| IO.userError "expected interactive-only diagnostic sync_file to stream fileProgress"
   if !lastProgress.done then
@@ -262,12 +351,11 @@ private def runTodoThenSyncDiagnosticSummarySmoke
     payload := .todo {
       path
       version
-      line := 0
-      character := 0
-      endLine := 22
-      endCharacter := 0
+      range? := some {
+        start := { line := 0, character := 0 }
+        «end» := { line := 22, character := 0 }
+      }
       kinds? := some #[.diagnostic]
-      suggest? := some .none
     }
   }
   let todoResult : Beam.LSP.Todo.TodoResult ← IO.ofExcept <| fromJson? (← expectOk todoResp)
@@ -303,10 +391,10 @@ private def runTodoCodeActionResolveSmoke
     payload := .todo {
       path
       version
-      line := BeamTest.Fixtures.TodoFixture.codeActionLine
-      character := BeamTest.Fixtures.TodoFixture.codeActionStartCharacter
-      endLine := BeamTest.Fixtures.TodoFixture.codeActionLine
-      endCharacter := BeamTest.Fixtures.TodoFixture.codeActionEndCharacter
+      range? := some {
+        start := { line := BeamTest.Fixtures.TodoFixture.codeActionLine, character := BeamTest.Fixtures.TodoFixture.codeActionStartCharacter }
+        «end» := { line := BeamTest.Fixtures.TodoFixture.codeActionLine, character := BeamTest.Fixtures.TodoFixture.codeActionEndCharacter }
+      }
       kinds? := some #[.codeAction]
     }
   }
@@ -377,7 +465,7 @@ private def runReportedOnlyDiagnosticSmoke
   if res.readiness.blockingErrorCount != 0 || !res.readiness.saveReady then
     throw <| IO.userError
       s!"expected reported-only diagnostic readiness to stay clean, got {(toJson res).compress}"
-  unless res.readiness.blockingDiagnostics.isEmpty &&
+  unless !(res.diagnostics.items.any (·.saveBlocking)) &&
       res.readiness.blockingMessages.isEmpty do
     throw <| IO.userError
       s!"expected reported-only diagnostic result to omit blocking evidence, got {(toJson res).compress}"
@@ -389,6 +477,47 @@ private def runReportedOnlyDiagnosticSmoke
   unless diagnostics.isEmpty do
     throw <| IO.userError
       s!"expected reported-only diagnostic sync_file to stream no diagnostics, got {(toJson diagnostics).compress}"
+
+private def runTraceStaleMarkerSyncSmoke
+    (endpoint : Beam.Broker.Endpoint)
+    (root : System.FilePath) : IO Unit := do
+  let dir := root / ".tmp" / s!"beam-trace-stale-smoke-{← IO.monoNanosNow}"
+  IO.FS.createDirAll dir
+  let path := dir / "TraceStaleMarker.lean"
+  IO.FS.writeFile path <| String.intercalate "\n" [
+    "import Lean",
+    "open Lean",
+    "set_option trace.Meta.debug true in",
+    "#eval show MetaM Unit from do",
+    "  withTraceNode `Meta.debug (fun _ => pure m!\"trace parent\") do",
+    "    trace[Meta.debug] \"Imports are out of date and should be rebuilt\"",
+    ""
+  ]
+  let relPath := Beam.pathRelativeToRootOrSelf root path
+  try
+    let resp ← runClient endpoint {
+      payload := .syncFile {
+        path := relPath
+        diagnostics? := some .all
+      }
+    }
+    let res ← requireSyncFileResult "trace stale-marker sync_file" (← expectOk resp)
+    unless res.readiness.saveReady && res.readiness.reason == "ok" &&
+        res.diagnostics.items.any (fun item =>
+          item.severity? == some .information &&
+            !item.saveBlocking &&
+            item.message.contains "trace parent") do
+      throw <| IO.userError
+        s!"expected trace stale-marker sync_file to succeed without false stale-import veto, got {(toJson res).compress}"
+    discard <| expectOk <| ← runClient endpoint {
+      payload := .close { path := relPath }
+    }
+  finally
+    try
+      if ← dir.pathExists then
+        IO.FS.removeDirAll dir
+    catch _ =>
+      pure ()
 
 private def runPartialProgressSmoke
     (endpoint : Beam.Broker.Endpoint) : IO Unit := do
@@ -453,6 +582,65 @@ private def runConcurrentSmoke
     throw <| IO.userError
       s!"expected concurrent sync_file fileProgress.done = true, got {(toJson concurrentSyncTop).compress}"
 
+private def referenceLines (label : String) (result : Json) : IO (Array Nat) := do
+  let .arr locations := result
+    | throw <| IO.userError s!"{label}: expected a location array, got {result.compress}"
+  locations.mapM fun location =>
+    IO.ofExcept <| do
+      let range ← location.getObjVal? "range"
+      let start ← range.getObjVal? "start"
+      start.getObjValAs? Nat "line"
+
+/-- Lean's watchdog answers references from an index that the file worker finalizes after
+reporting the file done. A query right after `update` must still see that version's references. -/
+private def runFreshReferencesSmoke
+    (endpoint : Beam.Broker.Endpoint)
+    (root : System.FilePath) : IO Unit := do
+  let dir := root / ".tmp" / s!"beam-daemon-fresh-references-{← IO.monoNanosNow}"
+  IO.FS.createDirAll dir
+  let path := dir / "FreshReferences.lean"
+  let body := [
+    "import Lean",
+    "",
+    "open Lean Elab Command",
+    "",
+    "elab \"references_sleep_cmd\" : command => do",
+    "  IO.sleep 1500",
+    "",
+    "def freshReferenceTarget : Nat := 0",
+    "",
+    "references_sleep_cmd",
+    "",
+    "def freshReferenceUse : Nat := freshReferenceTarget + 1",
+    ""
+  ]
+  try
+    IO.FS.writeFile path (String.intercalate "\n" body)
+    let version ← updateVersion endpoint path.toString
+    let fresh ← expectOk (← runClient endpoint {
+      payload := .references {
+        path := path.toString, version, line := 7, character := 4, includeDeclaration? := some true }
+    })
+    let freshLines ← referenceLines "fresh references" fresh
+    unless freshLines.contains 7 && freshLines.contains 11 do
+      throw <| IO.userError
+        s!"references right after update missed the declaration or later use: {fresh.compress}"
+    -- Shift every line; an answer from the previous version's index would report the old lines.
+    IO.FS.writeFile path (String.intercalate "\n" ("-- shifted" :: body))
+    let shiftedVersion ← updateVersion endpoint path.toString
+    let shifted ← expectOk (← runClient endpoint {
+      payload := .references {
+        path := path.toString, version := shiftedVersion, line := 8, character := 4
+        includeDeclaration? := some true }
+    })
+    let shiftedLines ← referenceLines "shifted references" shifted
+    unless shiftedLines.contains 8 && shiftedLines.contains 12 && !shiftedLines.contains 11 do
+      throw <| IO.userError
+        s!"references after an edit did not describe the edited version: {shifted.compress}"
+    discard <| expectOk (← runClient endpoint { payload := .close { path := path.toString } })
+  finally
+    IO.FS.removeDirAll dir
+
 private def runRequestAndGoalsSmoke
     (endpoint : Beam.Broker.Endpoint) : IO Unit := do
   let commandPath := "tests/scenario/docs/CommandA.lean"
@@ -484,6 +672,32 @@ private def runRequestAndGoalsSmoke
   let hoverContents ← IO.ofExcept <| hover.getObjVal? "contents"
   let hoverValue ← IO.ofExcept <| hoverContents.getObjValAs? String "value"
   expectStringContains "hover markdown" hoverValue "answerA : Nat"
+
+  let staleHover ← runClient endpoint {
+    payload := .hover { path := commandPath, version := 99, line := 0, character := 0 }
+  }
+  expectErrCode staleHover "contentModified"
+  expectVersionMismatchData "requested hover version" staleHover 99 commandVersion
+  let some error := staleHover.error? | throw <| IO.userError "stale hover lost its error"
+  expectStringContains "requested hover wording" error.message "requested version 99"
+  expectStringContains "accepted hover wording" error.message s!"accepted version {commandVersion}"
+  if error.message.contains "source changed on disk" then
+    throw <| IO.userError "unchanged source was described as a disk change"
+  let position : Beam.Broker.RequestPosition := {
+    path := commandPath, version := commandVersion, line := 50, character := 0 }
+  for payload in #[Beam.Broker.RequestPayload.hover position,
+      .signatureHelp position, .definition position,
+      .references { path := commandPath, version := commandVersion, line := 50, character := 0 }] do
+    expectErrCode (← runClient endpoint { payload }) "invalidParams"
+  let beyondEol ← runClient endpoint {
+    payload := .hover { path := commandPath, version := commandVersion, line := 0, character := 500 }
+  }
+  expectErrCode beyondEol "invalidParams"
+  let noHover ← expectOk (← runClient endpoint {
+    payload := .hover { path := commandPath, version := commandVersion, line := 1, character := 0 }
+  })
+  if noHover != Json.null then
+    throw <| IO.userError s!"valid EOF with no hover should remain null: {noHover.compress}"
 
   let signaturePath := "tests/scenario/docs/SignatureHelp.lean"
   let signatureVersion ← updateVersion endpoint signaturePath
@@ -578,24 +792,6 @@ private def runRequestAndGoalsSmoke
   if afterGoals != Json.arr #[] then
     throw <| IO.userError s!"expected no goals after trivial, got {afterGoals.compress}"
 
-  let speculativeGoalsResp ← runClient endpoint {
-    payload := .goals {
-      path := proofPath
-      version := proofVersion
-      line := 1
-      character := 2
-      text? := some "exact trivial"
-      mode? := some .before
-    }
-  }
-  expectErrCode speculativeGoalsResp "invalidParams"
-  let speculativeGoalsMessage ←
-    requireErrorMessage "lean goals speculative text" speculativeGoalsResp
-  expectStringContains
-    "lean goals speculative text"
-    speculativeGoalsMessage
-    "does not accept speculative text"
-
 private def runCancelSmoke
     (endpoint : Beam.Broker.Endpoint) : IO Unit := do
   let slowRequestId := some "cancel-slow"
@@ -656,22 +852,46 @@ private def runWorkerExitSmoke
   let workerExitRequestId := some "worker-exit-slow"
   let slowPath := "tests/scenario/docs/SlowPoll.lean"
   let slowVersion ← updateVersion endpoint slowPath
+  let beforeStats ← expectOk <| ← runClient endpoint {
+    Beam.Broker.Request.stats with workspaceId? := some testWorkspaceId
+  }
+  let beforeMetrics ← requireObjVal "pre-restart stats" "metrics" beforeStats
+  let beforeRequests ← IO.ofExcept <| beforeMetrics.getObjValAs? Nat "requestCount"
+  let beforeStarts ← IO.ofExcept <| beforeMetrics.getObjValAs? Nat "sessionStarts"
+  let beforeRestarts ← IO.ofExcept <| beforeMetrics.getObjValAs? Nat "sessionRestarts"
+  let startedPath := root / ".tmp" / s!"beam-worker-exit-{← IO.monoNanosNow}.started"
+  IO.FS.createDirAll startedPath.parent.get!
   let slowTask ← IO.asTask (prio := Task.Priority.dedicated) <| runClientWithProgress endpoint {
     payload := .runAt {
       path := slowPath
       version := slowVersion
       line := 25
       character := 2
-      text := "poll_sleep_cmd"
+      text := s!"run_elab do\n  IO.FS.writeFile {(toJson startedPath.toString).compress} \"started\"\n  while true do\n    IO.sleep 30\n    Lean.Core.checkInterrupted"
     }
     clientRequestId? := workerExitRequestId
   }
-  IO.sleep 200
-  killLeanServerForEndpoint endpoint root
+  -- Killing before run_at enters Lean can send the request to a replacement
+  -- session instead. Wait for the command itself, not an assumed dispatch delay.
+  try
+    let rec waitStarted : Nat → IO Unit
+      | 0 => throw <| IO.userError "worker-exit run_at did not enter Lean within 15 seconds"
+      | n + 1 => do
+          unless ← startedPath.pathExists do
+            IO.sleep 10
+            waitStarted n
+    waitStarted 1500
+    killLeanServerForEndpoint endpoint root
+  finally
+    if ← startedPath.pathExists then
+      IO.FS.removeFile startedPath
   let (slowResp, slowEvents) ← awaitTask "worker-exit slow run_at" slowTask
   expectErrCode slowResp "workerExited"
   let some workerExitError := slowResp.error?
     | throw <| IO.userError s!"expected worker-exit error, got {(toJson slowResp).compress}"
+  unless workerExitError.data?.bind (fun data =>
+      (data.getObjValAs? Beam.Broker.WorkerRecovery "recovery").toOption) == some .newBackend do
+    throw <| IO.userError "confirmed backend exit must distinguish restart from file-worker sync"
   unless workerExitError.message.contains "Lean backend failed after startup" do
     throw <| IO.userError s!"expected worker-exit phase diagnostic, got {(toJson slowResp).compress}"
   unless workerExitError.message.contains "backend stderr tail (last 16384 bytes):" do
@@ -701,6 +921,23 @@ private def runWorkerExitSmoke
     }
   }
   expectErrCode staleAfterRestart "contentModified"
+
+  let afterStats ← expectOk <| ← runClient endpoint {
+    Beam.Broker.Request.stats with workspaceId? := some testWorkspaceId
+  }
+  let afterMetrics ← requireObjVal "post-restart stats" "metrics" afterStats
+  let afterRequests ← IO.ofExcept <| afterMetrics.getObjValAs? Nat "requestCount"
+  let afterStarts ← IO.ofExcept <| afterMetrics.getObjValAs? Nat "sessionStarts"
+  let afterRestarts ← IO.ofExcept <| afterMetrics.getObjValAs? Nat "sessionRestarts"
+  require "request counters survive a Lean session restart" (afterRequests > beforeRequests)
+  require "a replacement session increments sessionStarts" (afterStarts == beforeStarts + 1)
+  require "a replacement session increments sessionRestarts" (afterRestarts == beforeRestarts + 1)
+  let session ← requireObjVal "post-restart stats" "session" afterStats
+  requireJsonBool "post-restart session" "active" true session
+  requireFieldAbsent "stats session" "workspaceId" session
+  requireFieldAbsent "stats session" "root" session
+  discard <| IO.ofExcept <| session.getObjValAs? Nat "epoch"
+  discard <| IO.ofExcept <| session.getObjValAs? Nat "openDocCount"
 
 private def runHandleSmoke
     (endpoint : Beam.Broker.Endpoint) : IO Unit := do
@@ -778,22 +1015,22 @@ private def runSaveAndStatsSmoke
     Beam.Broker.Request.stats with
     workspaceId? := some testWorkspaceId
   }
-  expectOpCountAtLeast stats "lean" "sync_file" 1
-  expectOpCountAtLeast stats "lean" "refresh_file" 1
-  expectOpCountAtLeast stats "lean" "update_file" 1
-  expectOpCountAtLeast stats "lean" "run_at" 3
+  expectOpCountAtLeast stats "sync_file" 1
+  expectOpCountAtLeast stats "refresh_file" 1
+  expectOpCountAtLeast stats "update_file" 1
+  expectOpCountAtLeast stats "run_at" 3
 
-  expectOpCountAtLeast stats "lean" "hover" 4
-  expectOpCountAtLeast stats "lean" "goals" 2
-  expectOpCountAtLeast stats "lean" "code_action_resolve" 1
-  expectOpCountAtLeast stats "lean" "run_with" 3
-  expectOpCountAtLeast stats "lean" "release" 1
-  expectOpCountAtLeast stats "lean" "save_olean" 1
-  expectBackendMetricAtLeast stats "lean" "cancelledCount" 1
-  expectBackendMetricAtLeast stats "lean" "workerExitedCount" 1
-  expectBackendMetricAtLeast stats "lean" "sessionRestarts" 1
-  expectOpMetricAtLeast stats "lean" "run_at" "cancelledCount" 1
-  expectOpMetricAtLeast stats "lean" "run_at" "workerExitedCount" 1
+  expectOpCountAtLeast stats "hover" 4
+  expectOpCountAtLeast stats "goals" 2
+  expectOpCountAtLeast stats "code_action_resolve" 1
+  expectOpCountAtLeast stats "run_with" 3
+  expectOpCountAtLeast stats "release" 1
+  expectOpCountAtLeast stats "save_olean" 1
+  expectMetricAtLeast stats "cancelledCount" 1
+  expectMetricAtLeast stats "workerExitedCount" 1
+  expectMetricAtLeast stats "sessionRestarts" 1
+  expectOpMetricAtLeast stats "run_at" "cancelledCount" 1
+  expectOpMetricAtLeast stats "run_at" "workerExitedCount" 1
 
 private def requireWorkspaceListed (payload : Json) (workspaceId : String) : IO Unit := do
   let workspaces ← IO.ofExcept <| payload.getObjVal? "workspaces"
@@ -821,13 +1058,12 @@ private def requireWorkspaceArrayListed (payload : Json) (workspaceId : String) 
 
 private def runWorkspaceLifecycleSmoke
     (endpoint : Beam.Broker.Endpoint)
-    (otherRoot plugin : System.FilePath)
-    (leanCmd : String) : IO Unit := do
+    (otherRoot _plugin : System.FilePath)
+    (_leanCmd : String) : IO Unit := do
   let workspaceId := "fixture"
   let initResp ← runClient endpoint {
     payload := .initWorkspace {
       root := otherRoot.toString
-      lean? := some { command := leanCmd, plugin := plugin.toString }
     }
     workspaceId? := some workspaceId
   }
@@ -838,7 +1074,6 @@ private def runWorkspaceLifecycleSmoke
   let duplicateRoot ← runClient endpoint {
     payload := .initWorkspace {
       root := otherRoot.toString
-      lean? := some { command := leanCmd, plugin := plugin.toString }
     }
     workspaceId? := some "duplicate"
   }
@@ -875,7 +1110,6 @@ private def runWorkspaceLifecycleSmoke
     payload := .initWorkspace {
       root := otherRoot.toString
       workspaceMode? := some .reset
-      lean? := some { command := leanCmd, plugin := plugin.toString }
     }
     workspaceId? := some workspaceId
   }
@@ -973,11 +1207,11 @@ private def runInitialWorkspaceDropDebugPayloadSmoke (endpoint : Beam.Broker.End
   })
   requireJsonBool "drop initial workspace" "dropped" true drop
   let stats ← expectOk (← runClient endpoint Beam.Broker.Request.stats)
-  for field in ["root", "sessions", "byBackend"] do
+  for field in ["root", "session", "metrics"] do
     requireFieldAbsent "stats after initial workspace drop" field stats
   discard <| requireObjVal "stats after initial workspace drop" "workspaces" stats
   let openDocs ← expectOk (← runClient endpoint Beam.Broker.Request.openDocs)
-  for field in ["root", "sessions"] do
+  for field in ["root", "session"] do
     requireFieldAbsent "open_docs after initial workspace drop" field openDocs
   discard <| requireObjVal "open_docs after initial workspace drop" "workspaces" openDocs
 
@@ -995,12 +1229,15 @@ def smokeMain : IO Unit := do
     runUpdateSmoke endpoint root
     runSyncSmoke endpoint
     runErrorOnlySyncSmoke endpoint root
+    runBoundedDiagnosticsSyncSmoke endpoint root
     runTodoThenSyncDiagnosticSummarySmoke endpoint
     runTodoCodeActionResolveSmoke endpoint
     runInteractiveOnlyDiagnosticSmoke endpoint
     runReportedOnlyDiagnosticSmoke endpoint
+    runTraceStaleMarkerSyncSmoke endpoint root
     runPartialProgressSmoke endpoint
     runConcurrentSmoke endpoint root
+    runFreshReferencesSmoke endpoint root
     runRequestAndGoalsSmoke endpoint
     runCancelSmoke endpoint
     runWorkerExitSmoke endpoint root

@@ -9,9 +9,9 @@ import Beam.Feedback
 import Beam.Feedback.Broker
 import Beam.Daemon.Debug
 import Beam.Lean.Workspace
-import Beam.Mcp.Options
 import Beam.Mcp.Protocol
-import Beam.Mcp.Runtime
+import Beam.Mcp.Reporting
+import Beam.Mcp.SetupError
 import Beam.System
 import Beam.Workspace
 import Beam.Version
@@ -28,55 +28,78 @@ transport I/O. The declarations under `Internal` are the narrow bridge used by t
 
 namespace Beam.Mcp.Server
 
-inductive LegacyProtocolPhase where
-  | awaitingInitialized
-  | ready
-  deriving BEq, Repr
+open Beam.Output
 
-structure LegacyProtocolState where
-  phase : LegacyProtocolPhase := .awaitingInitialized
-  logLevel : LogLevel := .debug
-  deriving Repr
+private structure OwnedWorkspace where
+  root : System.FilePath
+  description : Beam.Runtime.Description
+  serial : Nat
 
-inductive ProtocolState where
-  | undecided
-  | legacy (state : LegacyProtocolState)
-  | modern
-  deriving Repr
+private structure OwnedRuntime where
+  broker : Beam.Broker.ServerRuntime
+  /-- MCP admission evidence and instance tokens; the broker owns workspace membership. -/
+  workspaces : Std.HashMap Beam.Broker.WorkspaceId OwnedWorkspace := {}
+
+private inductive RuntimeState where
+  | active (owned? : Option OwnedRuntime)
+  | closed (cleanup : IO.Promise (Except IO.Error Unit))
+
+private def RuntimeState.owned? : RuntimeState → Option OwnedRuntime
+  | .active owned? => owned?
+  | .closed _ => none
+
+private def runtimeClosedError : RpcError :=
+  RpcError.invalidRequest "MCP session is closed"
 
 structure ServerState where
   protocol : Std.Mutex ProtocolState
-  private runtime : Std.Mutex (Option Beam.Broker.ServerRuntime)
+  private runtime : Std.Mutex RuntimeState
+  /-- Allocated under `runtime`; never reset when a workspace/runtime is dropped. -/
+  private nextWorkspaceInstance : IO.Ref Nat
 
 def ServerState.create : IO ServerState := do
   pure {
     protocol := ← Std.Mutex.new .undecided
-    runtime := ← Std.Mutex.new none
+    runtime := ← Std.Mutex.new (.active none)
+    nextWorkspaceInstance := ← IO.mkRef 0
   }
 
 def ServerState.protocolState (state : ServerState) : IO ProtocolState :=
   state.protocol.atomically get
 
 private def ServerState.runtime? (state : ServerState) : IO (Option Beam.Broker.ServerRuntime) :=
-  state.runtime.atomically get
+  state.runtime.atomically do return (← get).owned?.map (·.broker)
 
-/-- Close and forget the in-process broker runtime owned by this MCP server state. -/
-def ServerState.closeRuntime (state : ServerState) : IO Unit :=
-  state.runtime.atomically do
+/-- Permanently close admission, detach the runtime, and share its exact cleanup outcome. -/
+def ServerState.closeRuntime (state : ServerState) : IO Unit := do
+  let cleanup ← IO.Promise.new
+  let (owned?, completion, first) ← state.runtime.atomically do
     match ← get with
-    | none => pure ()
-    | some runtime =>
-        -- Transfer ownership out of the state before waiting for broker teardown. A concurrent
-        -- creator remains excluded by the same mutex, and repeated close calls are idempotent.
-        set (none : Option Beam.Broker.ServerRuntime)
-        runtime.close
+    | .closed completion => pure (none, completion, false)
+    | .active owned? =>
+        set (RuntimeState.closed cleanup)
+        pure (owned?, cleanup, true)
+  if first then
+    let result ← try
+      if let some owned := owned? then owned.broker.close
+      pure (.ok ())
+    catch error => pure (.error error)
+    completion.resolve result
+  let some result ← IO.wait completion.result?
+    | throw <| IO.userError "MCP runtime cleanup promise was dropped"
+  match result with
+  | .ok () => pure ()
+  | .error error => throw error
+
+/-- Delivery policy is selected by the producer, never inferred from a JSON envelope. -/
+inductive NotificationDelivery where
+  | diagnostic
+  | replaceableProgress
 
 structure NotificationSink where
-  send : Json → IO Unit := fun _ => pure ()
-
-private inductive LogPolicy where
-  | legacy (state : ServerState)
-  | request (minimum? : Option LogLevel)
+  send : NotificationDelivery → Json → IO Unit := fun _ _ => pure ()
+  attachWorkspaceOutput? :
+    Option (WorkspaceTextContext → IO (Except RpcError Beam.WorkspaceOutput.Buffer)) := none
 
 private structure Notifier where
   logPolicy : LogPolicy
@@ -88,14 +111,29 @@ private def notifierFor
     (notifications : NotificationSink) : Notifier :=
   let logPolicy :=
     match admitted with
-    | .legacy => LogPolicy.legacy state
+    | .legacy => LogPolicy.legacy state.protocol
     | .modern context => LogPolicy.request context.logLevel?
   { logPolicy, sink := notifications }
 
 private def Notifier.send (notifier : Notifier) (json : Json) : IO Unit :=
-  notifier.sink.send json
+  notifier.sink.send .diagnostic json
 
-abbrev Options := Beam.Mcp.Options
+private def Notifier.progress (notifier : Notifier) (json : Json) : IO Unit :=
+  notifier.sink.send .replaceableProgress json
+
+/-- Application effects supplied at the process boundary; no installation discovery lives here. -/
+structure Options where
+  resolveRuntime : Beam.Runtime.Admission → System.FilePath → IO (Except RpcError Beam.Runtime.Description) :=
+    fun _ _ => pure <| .error <| runtimeSetupError runtimeSetupGuidance
+  /-- Read-only reuse admission against the workspace's retained installation member. -/
+  admitRuntime : Beam.Runtime.Admission → System.FilePath → Beam.Runtime.Description →
+      IO (Except RpcError Unit) :=
+    fun _ _ _ => pure <| .error <| runtimeSetupError "runtime reuse policy is not configured"
+  identity : IO Beam.Version.Identity := pure {
+    name := Beam.Version.mcpServerName
+    mcpProtocol? := some Beam.Version.mcpProtocolVersion
+  }
+  toolset : Toolset := .full
 
 def Internal.traceEnabled (envName : String) : IO Bool := do
   match ← IO.getEnv envName with
@@ -231,26 +269,14 @@ def Internal.projectStreamDiagnostic
   else
     .diagnostic
 
-private def Notifier.minimumLogLevel? (notifier : Notifier) : IO (Option LogLevel) := do
-  match notifier.logPolicy with
-  | .legacy state =>
-      match ← state.protocolState with
-      | .legacy legacy => pure <| some legacy.logLevel
-      | .undecided | .modern => pure none
-  | .request minimum? => pure minimum?
-
 private def Notifier.couldEmitNotice (notifier : Notifier) : Bool :=
-  match notifier.logPolicy with
-  -- Legacy logging is connection-wide and may change while this request is pending.
-  | .legacy _ => true
-  | .request (some minimum) => minimum.allows .notice
-  | .request none => false
+  notifier.logPolicy.mayAllow .notice
 
 private def Notifier.emitLogNotification
     (notifier : Notifier)
     (level : LogLevel)
     (notification : Json) : IO Unit := do
-  match ← notifier.minimumLogLevel? with
+  match ← notifier.logPolicy.minimumLogLevel? with
   | some minimum =>
       if minimum.allows level then
         notifier.send notification
@@ -267,7 +293,7 @@ private def emitDiagnosticLog
     (notifier : Notifier)
     (diagnostic : Beam.Broker.StreamDiagnostic) : IO Unit := do
   let level := diagnosticLogLevel diagnostic.severity?
-  notifier.emitLog level "lean.diagnostic" (diagnosticJson diagnostic)
+  notifier.emitLog level "lean.diagnostic" (Beam.Output.diagnosticJson diagnostic)
 
 private def emitToolStatusLog
     (notifier : Notifier)
@@ -279,7 +305,7 @@ private structure RequestStatusState where
   emitted : Bool := false
 
 private structure RequestStatusEmitter where
-  requestId : Json
+  requestId : RequestId
   tool : ToolName
   path? : Option String
   state : Std.Mutex RequestStatusState
@@ -332,7 +358,7 @@ private def RequestStatusEmitter.create
   let timer ← Std.Internal.UV.Timer.mk delayMs.toUInt64 false
   try
     let emitter : RequestStatusEmitter := {
-      requestId := requestId.json
+      requestId
       tool
       path?
       state := ← Std.Mutex.new {}
@@ -355,13 +381,13 @@ private def toolPath? (arguments : Json) : Option String :=
   (arguments.getObjValAs? String "path").toOption
 
 private def decodeDropWorkspaceDescriptor
-    (arguments : Json) : Except ToolError Beam.Workspace.Descriptor := do
+    (arguments : Json) : Except OutputError Beam.Workspace.Descriptor := do
   let descriptor ←
     match Beam.Workspace.decodeDescriptorField arguments with
     | .ok descriptor => pure descriptor
-    | .error err => throw <| ToolError.invalidInput err
+    | .error err => throw <| OutputError.invalidInput err
   unless (System.FilePath.mk descriptor.root).isAbsolute do
-    throw <| ToolError.invalidInput "workspace root must be an absolute path"
+    throw <| OutputError.invalidInput "workspace root must be an absolute path"
   pure descriptor
 
 structure Internal.PreDispatchReporter where
@@ -388,7 +414,7 @@ def Internal.createPreDispatchReporter?
   let notifier := notifierFor state admitted notifications
   match params.progressToken? with
   | some progressToken =>
-      notifier.send <| progressNotification progressToken 1
+      notifier.progress <| progressNotification progressToken 1
         (some s!"{params.name.key}: preparing workspace eviction")
       pure <| some { initialProgress := 1, stop := pure () }
   | none =>
@@ -447,12 +473,6 @@ private def CallReporter.finish (reporter : CallReporter) : IO Unit := do
   | some status => status.finish
   | none => pure ()
 
-private def runtimeOptions (opts : Options) : Runtime.Options := {
-  leanCmd? := opts.leanCmd?
-  leanPlugin? := opts.leanPlugin?
-  beamCli? := opts.beamCli?
-}
-
 private def createRuntimeWithConfig
     (workspaceId : Beam.Broker.WorkspaceId)
     (config : Beam.Broker.BrokerConfig) :
@@ -462,73 +482,94 @@ private def createRuntimeWithConfig
   catch e =>
     pure <| .error <| runtimeSetupError e.toString
 
-private def createRuntimeForRoot
-    (opts : Options)
-    (workspaceId : Beam.Broker.WorkspaceId)
-    (root : System.FilePath) :
-    IO (Except RpcError (Beam.Broker.ServerRuntime × System.FilePath)) := do
-  match ← Runtime.mkBrokerConfig (runtimeOptions opts) root with
-  | .error err =>
-      pure <| .error err
-  | .ok config =>
-      match ← createRuntimeWithConfig workspaceId config with
-      | .ok runtime => pure <| .ok (runtime, config.root)
-      | .error err => pure <| .error err
+private def freshWorkspace (state : ServerState) (root : System.FilePath)
+    (description : Beam.Runtime.Description) : IO OwnedWorkspace := do
+  let serial ← state.nextWorkspaceInstance.get
+  state.nextWorkspaceInstance.set (serial + 1)
+  pure { root, description, serial }
 
-private def ensureBrokerWorkspace
-    (opts : Options)
-    (runtime : Beam.Broker.ServerRuntime)
-    (workspaceId : Beam.Broker.WorkspaceId)
-    (root : System.FilePath) : IO (Except RpcError System.FilePath) := do
-  match ← runtime.workspaceRoot? workspaceId with
-  | some trackedRoot =>
-      if trackedRoot == root then
-        pure <| .ok root
-      else
-        pure <| .error <| RpcError.invalidRequest
-          s!"workspace '{workspaceId}' is already initialized for {trackedRoot}, not {root}"
-  | none =>
-      match ← Runtime.mkBrokerConfig (runtimeOptions opts) root with
-      | .error err => pure <| .error err
-      | .ok config =>
-          match ← runtime.initWorkspaceWithConfig workspaceId config (some .set) with
-          | .ok initialized => pure <| .ok initialized.root
-          | .error failure =>
-              pure <| .error <| RpcError.invalidRequest failure.error.message
+private def cancelledBeforeDispatch : RpcError :=
+  RpcError.invalidRequest "request was cancelled before broker dispatch"
 
 private def ensureRuntimeForWorkspace
     (state : ServerState)
     (opts : Options)
     (workspaceId : Beam.Broker.WorkspaceId)
-    (root : System.FilePath) : IO (Except RpcError (Beam.Broker.ServerRuntime × System.FilePath)) := do
+    (root : System.FilePath)
+    (isCancelled : IO Bool) : IO (Except RpcError (Beam.Broker.ServerRuntime × System.FilePath × Nat)) := do
+  -- Only creation mutates the owned runtime. Reuse captures an immutable admission candidate.
+  let candidate : Except RpcError (Beam.Broker.ServerRuntime × OwnedWorkspace × Bool) ←
+      state.runtime.atomically do
+      if ← isCancelled then return .error cancelledBeforeDispatch
+      match ← get with
+      | .closed _ => return .error runtimeClosedError
+      | .active (some runtime) =>
+          if let some workspace := runtime.workspaces[workspaceId]? then
+            unless workspace.root == root do
+              return .error <| RpcError.invalidRequest
+                s!"workspace '{workspaceId}' is already initialized for {workspace.root}, not {root}"
+            return .ok (runtime.broker, workspace, true)
+          let context : Beam.Runtime.Admission := { isCancelled }
+          let description ← match ← opts.resolveRuntime context root with
+            | .ok description => pure description
+            | .error error => return .error error
+          if ← isCancelled then return .error cancelledBeforeDispatch
+          match ← runtime.broker.initWorkspaceWithConfig workspaceId (.ofRuntime root description) (some .set) with
+          | .error failure => return .error <| RpcError.invalidRequest failure.error.message
+          | .ok _ =>
+              let workspace ← freshWorkspace state root description
+              set (RuntimeState.active (some { runtime with workspaces := runtime.workspaces.insert workspaceId workspace }))
+              return .ok (runtime.broker, workspace, false)
+      | .active none =>
+          let context : Beam.Runtime.Admission := { isCancelled }
+          let description ← match ← opts.resolveRuntime context root with
+            | .ok description => pure description
+            | .error error => return .error error
+          if ← isCancelled then return .error cancelledBeforeDispatch
+          match ← createRuntimeWithConfig workspaceId (.ofRuntime root description) with
+          | .error error => return .error error
+          | .ok broker =>
+              let workspace ← freshWorkspace state root description
+              set (RuntimeState.active (some ({ broker, workspaces := ({} : Std.HashMap _ _).insert workspaceId workspace } : OwnedRuntime)))
+              return .ok (broker, workspace, false)
+  let (broker, captured, reused) ← match candidate with
+    | .error error => return .error error
+    | .ok candidate => pure candidate
+  if reused then
+    let context : Beam.Runtime.Admission := { isCancelled }
+    match ← opts.admitRuntime context root captured.description with
+    | .error error => return .error error
+    | .ok () => pure ()
+  if ← isCancelled then return .error cancelledBeforeDispatch
+  -- A direct server caller may drop/recreate while local admission is in progress.
+  -- Stdio additionally orders control operations using its existing stream fences.
   state.runtime.atomically do
-    match ← get with
-    | some runtime =>
-        match ← ensureBrokerWorkspace opts runtime workspaceId root with
-        | .ok canonicalRoot => pure <| .ok (runtime, canonicalRoot)
-        | .error err => pure <| .error err
-    | none =>
-        match ← createRuntimeForRoot opts workspaceId root with
-        | .error err => pure <| .error err
-        | .ok (runtime, canonicalRoot) =>
-            set (some runtime)
-            pure <| .ok (runtime, canonicalRoot)
+    let current ← match ← get with
+      | .closed _ => return .error runtimeClosedError
+      | .active none =>
+          return .error <| RpcError.invalidRequest "workspace was dropped during runtime admission; retry"
+      | .active (some current) => pure current
+    let some workspace := current.workspaces[workspaceId]?
+      | return .error <| RpcError.invalidRequest "workspace was dropped during runtime admission; retry"
+    unless workspace.serial == captured.serial do
+      return .error <| RpcError.invalidRequest "workspace was replaced during runtime admission; retry"
+    pure <| .ok (broker, root, captured.serial)
 
-private def workspaceErrorToToolError (err : Beam.Workspace.RootError) : ToolError :=
-  ToolError.invalidInput err.message
+private def workspaceErrorToOutputError (err : Beam.Workspace.RootError) : OutputError :=
+  OutputError.invalidInput err.message
 
 private structure ResolvedWorkspace where
   descriptor : Beam.Workspace.Descriptor
   root : System.FilePath
   workspaceId : Beam.Broker.WorkspaceId
 
-private def resolveWorkspace (arguments : Json) : IO (Except ToolError ResolvedWorkspace) := do
+private def resolveWorkspace (arguments : Json) : IO (Except OutputError ResolvedWorkspace) := do
   let descriptor ←
     match Beam.Workspace.decodeDescriptorField arguments with
     | .ok descriptor => pure descriptor
-    | .error err => return .error <| ToolError.invalidInput err
+    | .error err => return .error <| OutputError.invalidInput err
   match ← Beam.Lean.Workspace.resolveRoot descriptor.root with
-  | .error err => pure <| .error <| workspaceErrorToToolError err
+  | .error err => pure <| .error <| workspaceErrorToOutputError err
   | .ok root =>
       let descriptor := Beam.Workspace.Descriptor.ofRoot root
       pure <| .ok { descriptor, root, workspaceId := descriptor.cacheKey }
@@ -541,7 +582,7 @@ fall back to lexical normalization, so the canonical descriptor echoed by an ear
 request remains sufficient to evict or idempotently re-evict its cache.
 -/
 private def resolveWorkspaceForDrop
-    (arguments : Json) : IO (Except ToolError ResolvedWorkspace) := do
+    (arguments : Json) : IO (Except OutputError ResolvedWorkspace) := do
   let descriptor ←
     match decodeDropWorkspaceDescriptor arguments with
     | .ok descriptor => pure descriptor
@@ -555,17 +596,6 @@ private def resolveWorkspaceForDrop
   let descriptor := Beam.Workspace.Descriptor.ofRoot root
   pure <| .ok { descriptor, root, workspaceId := descriptor.cacheKey }
 
-private structure BeamStatsResult where
-  uptimeMs : Nat
-  workspaces : Json
-
-private def decodeBeamStatsResult (json : Json) : Except String BeamStatsResult := do
-  let uptimeMs ← json.getObjValAs? Nat "uptimeMs"
-  let workspaces ← json.getObjVal? "workspaces"
-  match workspaces with
-  | .obj _ => pure { uptimeMs, workspaces }
-  | other => throw s!"'workspaces' must be an object, got {other.compress}"
-
 private def handleBeamStats
     (state : ServerState) : IO Json := do
   let runtime ←
@@ -573,28 +603,18 @@ private def handleBeamStats
     | some runtime => pure runtime
     | none =>
         return callToolResult <| Json.mkObj [
-          ("uptimeMs", toJson (0 : Nat)),
+          ("uptime_ms", toJson (0 : Nat)),
           ("workspaces", Json.mkObj [])
         ]
   let brokerResp ← runtime.dispatchRequest Beam.Broker.Request.stats
   match normalizeBrokerResponse .beamStats brokerResp with
   | .error err =>
       pure <| callToolErrorResult err
-  | .ok result =>
-      match decodeBeamStatsResult result with
-      | .error err =>
-          pure <| callToolErrorResult <| ToolError.invalidResult
-            s!"invalid broker stats result: {err}"
-      | .ok stats =>
-          let result := Json.mkObj [
-            ("uptimeMs", toJson stats.uptimeMs),
-            ("workspaces", stats.workspaces)
-          ]
-          pure <| callToolResult result
+  | .ok result => pure <| callToolResult result
 
 private def handleDropWorkspace
-    (runtime? : Option Beam.Broker.ServerRuntime)
-    (workspace : ResolvedWorkspace) : IO Json := do
+    (state : ServerState)
+    (workspace : ResolvedWorkspace) : IO (Except RpcError Json) := do
   let resultJson (dropped invalidatedHandles : Bool) (reason? : Option String := none) : Json :=
     Json.mkObj <| [
       ("workspace", toJson workspace.descriptor),
@@ -603,40 +623,48 @@ private def handleDropWorkspace
     ] ++ match reason? with
       | some reason => [("reason", toJson reason)]
       | none => []
-  match runtime? with
-  | none =>
-      pure <| callToolResult <| resultJson false false (some "notFound")
-  | some runtime =>
-      match ← runtime.dropWorkspace workspace.workspaceId with
-      | .ok dropped =>
-          pure <| callToolResult <|
-            resultJson dropped.dropped dropped.invalidatedHandles dropped.reason?
-      | .error failure =>
-          pure <| callToolErrorResult <| ToolError.fromBrokerError failure.error
-
-private def resolvedBeamHome? : IO (Option System.FilePath) := do
-  match ← IO.getEnv "BEAM_HOME" with
-  | some home =>
-      try
-        pure <| some (← IO.FS.realPath <| System.FilePath.mk home)
-      catch _ =>
-        pure <| some (System.FilePath.mk home)
-  | none => pure none
+  let captured : Except RpcError (Option (Beam.Broker.ServerRuntime × Option Nat)) ←
+      state.runtime.atomically do
+    match ← get with
+    | .closed _ => pure (.error runtimeClosedError)
+    | .active none => pure (.ok none)
+    | .active (some runtime) =>
+        pure <| .ok <| some (runtime.broker, runtime.workspaces[workspace.workspaceId]?.map (·.serial))
+  let runtime? ← match captured with
+    | .error error => return .error error
+    | .ok runtime? => pure runtime?
+  let some (broker, serial?) := runtime?
+    | return .ok <| callToolResult <| resultJson false false (some "notFound")
+  try
+    -- Detached-session cleanup can block. It must not retain the lock needed to close admission
+    -- and detach the runtime, including teardown of every other workspace after EOF.
+    match ← broker.dropWorkspace workspace.workspaceId with
+    | .ok dropped =>
+        pure <| .ok <| callToolResult <| resultJson dropped.dropped dropped.invalidatedHandles dropped.reason?
+    | .error failure =>
+        pure <| .ok <| callToolErrorResult <| OutputError.fromControlFailure failure
+  finally
+    -- Removal commits before cleanup, which may throw. Serials are allocated by ServerState and
+    -- never reused. Reconcile only that captured instance; late cleanup must neither erase a
+    -- recreated workspace nor reopen a closed session.
+    if let some serial := serial? then
+      if (← broker.workspaceRoot? workspace.workspaceId).isNone then
+        state.runtime.atomically do
+          match ← get with
+          | .active (some current) =>
+              if current.workspaces[workspace.workspaceId]?.any (·.serial == serial) then
+                set (RuntimeState.active (some { current with
+                  workspaces := current.workspaces.erase workspace.workspaceId }))
+          | .active none | .closed _ => pure ()
 
 private def serverIdentity
     (opts : Options)
     (activeRoot? : Option System.FilePath := none)
     (runtimeActive? : Option Bool := none) : IO Beam.Version.Identity := do
-  let home? ← resolvedBeamHome?
-  let appPath ← IO.appPath
-  let wrapper? ← IO.getEnv "BEAM_WRAPPER_PATH"
-  Beam.Version.mcpServerIdentity
-    home?
-    opts.beamCli?
-    (some appPath.toString)
-    activeRoot?
+  pure { (← opts.identity) with
+    activeRoot? := activeRoot?.map (·.toString)
     runtimeActive?
-    (wrapper? := wrapper?)
+  }
 
 def Internal.serverVersionText (opts : Options) : IO String := do
   pure (← serverIdentity opts).text
@@ -706,12 +734,12 @@ private def handleBeamFeedback
     match fromJson? (α := Beam.Feedback.Input) (feedbackCoreInputArguments arguments) with
     | .ok input => pure input
     | .error err =>
-        return callToolErrorResult <| ToolError.invalidInput err
+        return callToolErrorResult <| OutputError.invalidInput err
   let includeCollected ←
     match feedbackIncludeCollected arguments with
     | .ok includeCollected => pure includeCollected
     | .error err =>
-        return callToolErrorResult <| ToolError.invalidInput err
+        return callToolErrorResult <| OutputError.invalidInput err
   emitProgress? progress? <|
     if input.confidential then
       "preparing confidential beam_feedback_report"
@@ -758,7 +786,7 @@ private def handleBeamFeedback
       else result.setObjVal! "workspace" (toJson descriptor)
     pure <| callToolResult result
   catch e =>
-    pure <| callToolErrorResult <| ToolError.invalidInput e.toString
+    pure <| callToolErrorResult <| OutputError.invalidInput e.toString
 
 private def brokerRequestForTool
     (workspaceId : Beam.Broker.WorkspaceId)
@@ -780,18 +808,22 @@ def Internal.handleToolCall
     (admitted : AdmittedRequestContext)
     (parsedParams : Except String CallToolParams)
     (notifications : NotificationSink)
-    (initialProgress : Nat := 0) : IO (Except RpcError Json) := do
+    (initialProgress : Nat := 0)
+    (isCancelled : IO Bool := pure false) : IO (Except RpcError Json) := do
   let notifier := notifierFor state admitted notifications
   let params ←
     match parsedParams with
     | .ok params => pure params
     | .error err => return .error <| RpcError.invalidParams err
-  let progress? ← ProgressEmitter.create? params.progressToken? notifier.send initialProgress
+  unless opts.toolset.contains params.name do
+    return .error <| RpcError.invalidParams
+      s!"tool '{params.name.key}' is not enabled in the '{opts.toolset.key}' MCP toolset"
+  let progress? ← ProgressEmitter.create? params.progressToken? notifier.progress initialProgress
   Internal.traceMcp
     s!"tools/call start id={req.id.label} tool={params.name.key} progressToken={params.progressToken?.isSome}"
   match params.name.validateInputFields params.arguments with
   | .error err =>
-      return .ok <| callToolErrorResult <| ToolError.invalidInput err
+      return .ok <| callToolErrorResult <| OutputError.invalidInput err
   | .ok () => pure ()
   if params.name == .leanDropWorkspace then
     let workspace ←
@@ -800,11 +832,10 @@ def Internal.handleToolCall
       | .error err => return .ok <| callToolErrorResult err
     if initialProgress == 0 then
       emitProgress? progress? s!"{params.name.key}: preparing workspace eviction"
-    let result ← state.runtime.atomically do
-      handleDropWorkspace (← get) workspace
+    let result ← handleDropWorkspace state workspace
     Internal.traceMcp
       s!"tools/call workspace drop complete id={req.id.label} tool={params.name.key}"
-    return .ok result
+    return result
   if params.name == .beamVersion then
     let result ← handleBeamVersion state opts
     Internal.traceMcp s!"tools/call version complete id={req.id.label} tool={params.name.key}"
@@ -842,12 +873,21 @@ def Internal.handleToolCall
     | .ok brokerReq => pure brokerReq
     | .error err =>
         Internal.traceMcp s!"tools/call invalid input id={req.id.label} tool={params.name.key} error={err}"
-        return .ok <| callToolErrorResult <| ToolError.invalidInput err
+        return .ok <| callToolErrorResult <| OutputError.invalidInput err
+  let output? ←
+    if notifier.logPolicy.mayAllow .info then
+      match notifications.attachWorkspaceOutput? with
+      | some attach =>
+          match ← attach { requestId := req.id, tool := params.name.key, policy := notifier.logPolicy } with
+          | .ok buffer => pure (some buffer)
+          | .error err => return .error err
+      | none => pure none
+    else pure none
   let reporter ← CallReporter.create notifier req.id params progress?
   try
     reporter.emitPreparing
-    let (runtime, root) ←
-      match ← ensureRuntimeForWorkspace state opts workspace.workspaceId workspace.root with
+    let (runtime, root, workspaceSerial) ←
+      match ← ensureRuntimeForWorkspace state opts workspace.workspaceId workspace.root isCancelled with
       | .ok runtimeAndRoot =>
           Internal.traceMcp s!"tools/call runtime ready id={req.id.label} tool={params.name.key}"
           pure runtimeAndRoot
@@ -861,9 +901,16 @@ def Internal.handleToolCall
     let emitBrokerProgress? : Option (Beam.Broker.SyncFileProgress → IO Unit) :=
       reporter.progress?.map fun _ => reporter.emitFileProgress
     Internal.traceMcp s!"tools/call dispatch broker id={req.id.label} tool={params.name.key}"
-    let brokerResp ← runtime.dispatchRequestWithHandle brokerReq beforeDispatch
+    let bindCurrentWorkspace : Beam.Broker.RequestHandle → IO Bool := fun handle => do
+      -- Check again after broker admission. A subsequent drop cancels that exact broker handle.
+      let current ← state.runtime.atomically do
+        pure <| (← get).owned?.any fun runtime =>
+          runtime.workspaces[workspace.workspaceId]?.any (·.serial == workspaceSerial)
+      if current then beforeDispatch handle else pure false
+    let brokerResp ← runtime.dispatchRequestWithHandle brokerReq bindCurrentWorkspace
       (emitProgress? := emitBrokerProgress?)
       (emitDiagnostic? := some emitDiagnostic)
+      (output? := output?)
     Internal.traceMcp
       s!"tools/call broker returned id={req.id.label} tool={params.name.key} ok={brokerResp.ok}"
     match normalizeBrokerResponse params.name brokerResp with
@@ -875,7 +922,9 @@ def Internal.handleToolCall
         Internal.traceMcp s!"tools/call tool error id={req.id.label} tool={params.name.key}"
         pure <| .ok <| callToolErrorResult err
   finally
-    reporter.finish
+    try reporter.finish
+    finally
+      if let some output := output? then output.seal
 
 private def handleReadyOperationRequest
     (state : ServerState)
@@ -898,8 +947,8 @@ private def handleReadyOperationRequest
           | .ok () => pure ()
       let result :=
         match admitted with
-        | .legacy => toolsListResult
-        | .modern _ => modernToolsListResult
+        | .legacy => toolsListResultFor opts.toolset
+        | .modern _ => modernToolsListResultFor opts.toolset
       pure <| successResponseForEra era req.id result
   | "tools/call" =>
       let parsedParams := parseCallToolParams req.params?

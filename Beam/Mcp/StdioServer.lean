@@ -5,163 +5,191 @@ Author: Emilio J. Gallego Arias
 -/
 
 import Beam.Broker.Server
+import Beam.Mcp.Admission
 import Beam.Mcp.Server
-import Beam.Mcp.SelfCheck
 import Beam.Mcp.Stdio
+import Beam.Mcp.StdioOutput
 
 open Lean
 
 /-!
 Stdio transport and concurrent request coordination for the MCP server.
 
-`runStdio` is the only stdin reader, and every stdout message passes through `OutputSink` so JSON-RPC
-messages remain serialized while independent tool calls execute concurrently.
+`runStdio` supervises one input reader and one output writer. Only complete saturation of the
+rejection reserve pauses input. Admitted work and broker cleanup never wait for stdout capacity.
 -/
 
 namespace Beam.Mcp.Server
 
 private def outgoingJsonLabel (json : Json) : String :=
-  let idLabel :=
-    match json.getObjVal? "id" with
-    | .ok id =>
-        match RequestId.fromJson? id with
-        | .ok id => id.label
-        | .error _ => id.compress
-    | .error _ => "<none>"
-  let methodLabel :=
-    match json.getObjVal? "method" with
-    | .ok (.str method) => method
-    | .ok method => method.compress
-    | .error _ => "<none>"
-  let kind :=
-    if methodLabel != "<none>" then
-      "method"
-    else if (json.getObjVal? "error").isOk then
-      "error"
-    else
-      "response"
+  let short (value : String) := (value.take 128).toString
+  let idLabel := match json.getObjVal? "id" with
+    | .ok (.str value) => short value
+    | .ok (.num value) => short (toString value)
+    | _ => "<none>"
+  let methodLabel := match json.getObjVal? "method" with
+    | .ok (.str value) => short value
+    | _ => "<none>"
+  let kind := if methodLabel != "<none>" then "method"
+    else if (json.getObjVal? "error").isOk then "error" else "response"
   s!"kind={kind} id={idLabel} method={methodLabel}"
 
-private def writeJsonLine (json : Json) : IO Unit := do
-  let payload := json.compress
+private def writeFrame (frame : Beam.Mcp.StdioOutput.Frame) : IO Unit := do
   let trace := ← Internal.traceEnabled "LEAN_BEAM_MCP_TRACE"
   if trace then
     let now ← IO.monoNanosNow
-    IO.eprintln s!"lean-beam-mcp trace {now}: stdout write start {outgoingJsonLabel json} chars={payload.length}"
+    IO.eprintln s!"lean-beam-mcp trace {now}: stdout write start {frame.label} chars={frame.text.length}"
   let stdout ← IO.getStdout
-  stdout.putStr (payload ++ "\n")
+  stdout.putStr frame.text
   if trace then
     let now ← IO.monoNanosNow
-    IO.eprintln s!"lean-beam-mcp trace {now}: stdout write putStr done {outgoingJsonLabel json}"
+    IO.eprintln s!"lean-beam-mcp trace {now}: stdout write putStr done {frame.label}"
   stdout.flush
   if trace then
     let now ← IO.monoNanosNow
-    IO.eprintln s!"lean-beam-mcp trace {now}: stdout write flush done {outgoingJsonLabel json}"
-
-private structure OutputSink where
-  mutex : Std.Mutex Unit
-
-private def OutputSink.create : BaseIO OutputSink := do
-  pure { mutex := ← Std.Mutex.new () }
-
-private def OutputSink.sendWhen
-    (sink : OutputSink)
-    (condition : IO Bool)
-    (json : Json) : IO Unit := do
-  sink.mutex.atomically do
-    if ← condition then
-      writeJsonLine json
-
-private def OutputSink.send (sink : OutputSink) (json : Json) : IO Unit := do
-  sink.sendWhen (pure true) json
+    IO.eprintln s!"lean-beam-mcp trace {now}: stdout write flush done {frame.label}"
 
 private inductive RequestPhase where
-  | active
+  | queued
+  | executing
   | clientCancelled
   | completed
   deriving BEq
 
 private inductive ClientCancellationPolicy where
   | cooperative
-  | nonCancellable
+  | protectStarted
   deriving BEq
 
 private structure InFlightState where
-  phase : RequestPhase := .active
+  phase : RequestPhase := .queued
   brokerRequest? : Option Beam.Broker.RequestHandle := none
 
 private structure InFlightRequest where
   id : RequestId
   brokerId : String
   cancellationPolicy : ClientCancellationPolicy
+  /-- The admission pool charged at registration and released once, after execution settles. -/
+  pool : Admission.Pool
   state : Std.Mutex InFlightState
-  done : IO.Promise Unit
+  executionDone : IO.Promise Unit
+  -- Resolved once the client cancels; the request may still be settling its execution.
+  clientCancelled : IO.Promise Unit
+  output : Beam.Mcp.StdioOutput.Slot
 
 private structure RoutingState where
   nextBrokerId : Nat := 1
   -- `inFlight` is the client-ID routing surface. `admitted` retains exact generations through
-  -- terminal output so EOF shutdown and control fences can still await them after ID retirement.
+  -- terminal output so delivery cleanup retains the exact admission after ID retirement.
   inFlight : Std.TreeMap RequestId InFlightRequest := {}
   admitted : Std.TreeMap String InFlightRequest := {}
-  controlBarrier? : Option (IO.Promise Unit) := none
+  controlBarrier? : Option InFlightRequest := none
   closing : Bool := false
+  admissions : Admission.Ledger := {}
 
 private inductive RequestRegistrationError where
   | duplicate
   | closing
+  | busy
 
 /-
-Nested coordinator locks flow in one direction:
-
-* progress → output → request for request notifications
-* output → request for active request messages
-
-Routing is released before runtime control, request, or output is acquired. Runtime control is owned
-by `ServerState` and does not acquire coordinator locks. Request state is inspected only after output
-serialization is available, so cancellation never waits for a blocked stdout write.
+Nested state locks flow routing → request → output. They perform only bounded in-memory transitions.
+No physical output, broker operation, or wait runs under a coordinator or output lock.
 -/
 private structure Coordinator where
   state : ServerState
   routing : Std.Mutex RoutingState
-  output : OutputSink
-  respondToCancellation : Bool
+  output : Beam.Mcp.StdioOutput.Writer
+  limits : Admission.Limits
+  /-- Deliver the terminal response even after client cancellation (owned pool workers). -/
+  respondToCancellation : Bool := false
 
-private def Coordinator.create (respondToCancellation : Bool) : IO Coordinator := do
+private def Coordinator.create (limits : Admission.Limits) (respondToCancellation : Bool := false) :
+    IO Coordinator := do
   pure {
     state := ← ServerState.create
     routing := ← Std.Mutex.new {}
-    output := ← OutputSink.create
+    output := ← Beam.Mcp.StdioOutput.start writeFrame
+    limits
     respondToCancellation
   }
+
+private def Coordinator.validateReplyId (coordinator : Coordinator) (id : Json) : IO Unit := do
+  let fallback := errorResponse id RpcError.outputLimit
+  match coordinator.output.validateReserved fallback (outgoingJsonLabel fallback) with
+  | .ok () => pure ()
+  | .error _ =>
+      throw <| IO.userError "JSON-RPC request ID cannot fit the reserved MCP error envelope"
+
+private def outputBudget : Admission.Pool → Beam.Mcp.StdioOutput.Budget
+  | .ordinary => .shared
+  | .controlReserve => .control
+  | .observationReserve => .observation
+
+/-- Reserve terminal output for the first candidate pool whose output budget has room. Each reserve
+pool has its own output budget, so neither pending ordinary output nor the other reserve's
+undelivered replies can deny a recovery admission. -/
+private def Coordinator.reserveOutput (coordinator : Coordinator)
+    (reservedBytes? : Option Nat := none) :
+    List Admission.Pool → IO (Option (Admission.Pool × Beam.Mcp.StdioOutput.Slot))
+  | [] => pure none
+  | pool :: pools => do
+      let budget := outputBudget pool
+      match ← coordinator.output.tryReserve budget reservedBytes? with
+      | some output => pure (some (pool, output))
+      | none => coordinator.reserveOutput reservedBytes? pools
 
 private def Coordinator.registerRequest
     (coordinator : Coordinator)
     (id : RequestId)
-    (cancellationPolicy : ClientCancellationPolicy) :
+    (cancellationPolicy : ClientCancellationPolicy)
+    (requestClass : Admission.RequestClass)
+    (reservedBytes? : Option Nat) :
     IO (Except RequestRegistrationError InFlightRequest) := do
+  coordinator.validateReplyId id
+  -- Ignore duplicates before reserving capacity; registration is driven by the sole reader, so a
+  -- pool with room here keeps it until the commit below.
+  let candidates : Except RequestRegistrationError (List Admission.Pool) ←
+      coordinator.routing.atomically do
+    let routing ← get
+    if routing.inFlight.contains id then return .error .duplicate
+    if routing.closing then return .error .closing
+    return .ok <| routing.admissions.candidates coordinator.limits requestClass
+  let candidates ← match candidates with
+    | .error reason => return .error reason
+    | .ok candidates => pure candidates
+  let some (pool, output) ← coordinator.reserveOutput reservedBytes? candidates | return .error .busy
   let request : InFlightRequest := {
     id
     brokerId := ""
     cancellationPolicy
+    pool
+    output
     state := ← Std.Mutex.new {}
-    done := ← IO.Promise.new
+    executionDone := ← IO.Promise.new
+    clientCancelled := ← IO.Promise.new
   }
-  coordinator.routing.atomically do
+  let result : Except RequestRegistrationError InFlightRequest ←
+      coordinator.routing.atomically do
     let routing ← get
     if routing.inFlight.contains id then
-      pure <| .error .duplicate
-    else if routing.closing then
-      pure <| .error .closing
-    else
-      let brokerId := s!"mcp:{routing.nextBrokerId}"
-      let request := { request with brokerId }
-      set {
-        routing with
-          nextBrokerId := routing.nextBrokerId + 1
-          inFlight := routing.inFlight.insert id request
-          admitted := routing.admitted.insert brokerId request
-      }
-      pure <| .ok request
+      return .error .duplicate
+    if routing.closing then
+      return .error .closing
+    let some admissions := routing.admissions.acquire? coordinator.limits pool
+      | return .error .busy
+    let brokerId := s!"mcp:{routing.nextBrokerId}"
+    let request := { request with brokerId }
+    set {
+      routing with
+        nextBrokerId := routing.nextBrokerId + 1
+        inFlight := routing.inFlight.insert id request
+        admitted := routing.admitted.insert brokerId request
+        admissions
+    }
+    return .ok request
+  if let .error _ := result then output.release
+  pure result
 
 private def Coordinator.retireRequestId
     (coordinator : Coordinator)
@@ -183,103 +211,86 @@ private def Coordinator.completeRequest
     modify fun routing =>
       { routing with admitted := routing.admitted.erase request.brokerId }
 
-private def InFlightRequest.resolveDone (request : InFlightRequest) : IO Unit := do
-  try
-    request.done.resolve ()
-  catch _ =>
-    pure ()
+/-- Release execution admission once, independently of response storage and delivery. -/
+private def Coordinator.finishExecution (coordinator : Coordinator) (request : InFlightRequest) : IO Unit :=
+  coordinator.routing.atomically do
+    if ← request.executionDone.isResolved then return
+    modify fun routing => { routing with admissions := routing.admissions.release request.pool }
+    request.state.atomically do modify fun current => { current with brokerRequest? := none }
+    request.executionDone.resolve ()
 
 private def InFlightRequest.isActive (request : InFlightRequest) : IO Bool := do
   request.state.atomically do
-    pure ((← get).phase == .active)
+    let phase := (← get).phase
+    pure (phase == .queued || phase == .executing)
 
 private def awaitPromise (label : String) (promise : IO.Promise Unit) : IO Unit := do
   let some _ ← IO.wait promise.result?
     | throw <| IO.userError s!"{label} promise was dropped"
   pure ()
 
-private def resolvePromise (promise : IO.Promise Unit) : IO Unit := do
-  try
-    promise.resolve ()
-  catch _ =>
-    pure ()
+/-- Workspace controls fence execution and cleanup, independently of terminal output. -/
+private def InFlightRequest.awaitExecution (request : InFlightRequest) : IO Unit :=
+  awaitPromise s!"in-flight execution {request.id.label}" request.executionDone
+
+private def awaitExecutions (requests : Array InFlightRequest) : IO Unit := do
+  for request in requests do request.awaitExecution
+
+/--
+A workspace drop waits for earlier execution unless the client has cancelled it. Cancellation is
+soft: an abandoned producer may never settle cooperatively, and the drop's backend shutdown may be
+what stops it. The abandoned request keeps its execution admission until it settles.
+-/
+private def InFlightRequest.awaitDropFence (request : InFlightRequest) : IO Unit := do
+  let some _ ← IO.waitAny [request.executionDone.result?, request.clientCancelled.result?]
+    | throw <| IO.userError s!"in-flight execution {request.id.label} promise was dropped"
+  pure ()
 
 private def Coordinator.currentControlBarrier?
-    (coordinator : Coordinator) : IO (Option (IO.Promise Unit)) := do
+    (coordinator : Coordinator) : IO (Option InFlightRequest) := do
   coordinator.routing.atomically do
     pure (← get).controlBarrier?
 
-private structure ControlRequestFence where
-  previous? : Option (IO.Promise Unit)
-  done : IO.Promise Unit
-  priorRequests : Array InFlightRequest
-
 private def Coordinator.pushControlBarrier
     (coordinator : Coordinator)
-    (request : InFlightRequest) : IO ControlRequestFence := do
-  let done ← IO.Promise.new
-  let (previous?, priorRequests) ← coordinator.routing.atomically do
+    (request : InFlightRequest) : IO (Array InFlightRequest) :=
+  coordinator.routing.atomically do
     let routing ← get
     let priorRequests := routing.admitted.toList.filterMap (fun (_, other) =>
       if other.brokerId == request.brokerId then none else some other) |>.toArray
-    set { routing with controlBarrier? := some done }
-    pure (routing.controlBarrier?, priorRequests)
-  pure { previous?, done, priorRequests }
+    set { routing with controlBarrier? := some request }
+    pure priorRequests
 
-private def awaitControlBarrier (barrier? : Option (IO.Promise Unit)) : IO Unit := do
-  match barrier? with
-  | none => pure ()
-  | some barrier => awaitPromise "MCP workspace control" barrier
+/-- Acquire execution ownership after fences, atomically against EOF and cancellation. -/
+private def Coordinator.startExecution (coordinator : Coordinator) (request : InFlightRequest) : IO Bool :=
+  coordinator.routing.atomically do
+    let closing := (← get).closing
+    request.state.atomically do
+      let current ← get
+      if current.phase != .queued then return false
+      if closing then
+        set { current with phase := .clientCancelled }
+        return false
+      set { current with phase := .executing }
+      return true
 
-private def InFlightRequest.sendIfActive
-    (request : InFlightRequest)
-    (output : OutputSink)
-    (json : Json) : IO Unit := do
-  output.sendWhen request.isActive json
+private def InFlightRequest.notify (request : InFlightRequest)
+    (delivery : NotificationDelivery) (json : Json) : IO Unit := do
+  if !(← request.isActive) then return
+  match delivery with
+  | .diagnostic => request.output.diagnostic json (outgoingJsonLabel json)
+  | .replaceableProgress => request.output.progress json (outgoingJsonLabel json)
 
 private def InFlightRequest.bindBrokerRequest
     (request : InFlightRequest)
     (brokerRequest : Beam.Broker.RequestHandle) : IO Bool := do
   request.state.atomically do
     let current ← get
-    if current.phase == .active then
+    if current.phase == .executing then
       set { current with brokerRequest? := some brokerRequest }
       pure true
     else
       pure false
-
-private def Coordinator.finishRequest
-    (coordinator : Coordinator)
-    (request : InFlightRequest)
-    (response : Json) : IO Unit := do
-  try
-    let sendResponse ← request.state.atomically do
-      let current ← get
-      match current.phase with
-      | .active =>
-          set { current with phase := .completed }
-          pure true
-      | .clientCancelled =>
-          set { current with phase := .completed }
-          pure coordinator.respondToCancellation
-      | .completed =>
-          pure false
-    -- Retire the exact admission before its terminal response becomes visible. A client may reuse
-    -- an ID as soon as it observes that response; retaining the routing entry until after the write
-    -- creates a race in which the new request is mistaken for a duplicate active request.
-    coordinator.retireRequestId request
-    if sendResponse then
-      coordinator.output.send response
-  finally
-    -- Retry retirement when an earlier state/routing operation failed, and make every cleanup step
-    -- independent. Barriers observe completion only after the terminal write has finished.
-    try
-      coordinator.retireRequestId request
-    finally
-      try
-        coordinator.completeRequest request
-      finally
-        request.resolveDone
 
 private def traceMcpSafely (message : String) : IO Unit := do
   try
@@ -287,79 +298,251 @@ private def traceMcpSafely (message : String) : IO Unit := do
   catch _ =>
     pure ()
 
-/--
-Own one registered request through terminal completion.
+/-- Delivery omissions annotate the response, leaving the operation's result and metadata intact. -/
+private def withDiagnosticOmissions (response : Json) (omitted : Nat) : Json := Id.run do
+  if omitted == 0 then return response
+  let output := Json.mkObj [("diagnostics_omitted", toJson omitted)]
+  if let .ok result@(.obj _) := response.getObjVal? "result" then
+    let metadata := match result.getObjVal? "_meta" with
+      | .ok metadata@(.obj _) => metadata
+      | _ => Json.mkObj []
+    return response.setObjVal! "result" <|
+      result.setObjVal! "_meta" (metadata.setObjVal! "lean-beam/output" output)
+  if let .ok error@(.obj _) := response.getObjVal? "error" then
+    let data := match error.getObjVal? "data" with
+      | .ok data@(.obj _) => data
+      | .ok original => Json.mkObj [("original_data", original)]
+      | .error _ => Json.mkObj []
+    return response.setObjVal! "error" <|
+      error.setObjVal! "data" (data.setObjVal! "lean-beam/output" output)
+  return response
 
-`after` belongs to the same ownership scope and runs after the request's terminal write attempt. In
-particular, a workspace-control fence is not released before the request is retired and its `done`
-promise is resolved.
--/
+private def jsonObjField? (obj : Json) (field : String) : Option Json :=
+  match obj.getObjVal? field with
+  | .ok value@(.obj _) => some value
+  | _ => none
+
+/-- Strip non-empty `diagnostics.items` from a `lean_save` / `lean_close_save` payload (committed,
+refused, or post-commit failure) and record the exact count in `diagnostics.omitted` so the full
+typed receipt can fit inside its pre-reserved output slot under stdout backpressure. Plain
+`lean_sync` / `lean_refresh` responses are intentionally left untouched. -/
+private def compactSyncDiagnosticsField? (obj : Json) : Option Json := do
+  let diagnostics ← jsonObjField? obj "diagnostics"
+  let items ← (diagnostics.getObjValAs? (Array Json) "items").toOption
+  if items.isEmpty then none
+  let existingOmitted := (diagnostics.getObjValAs? Nat "omitted").toOption.getD 0
+  let compactedDiagnostics :=
+    diagnostics
+      |>.setObjVal! "items" (Json.arr #[])
+      |>.setObjVal! "omitted" (toJson (existingOmitted + items.size))
+  pure <| obj.setObjVal! "diagnostics" compactedDiagnostics
+
+private def compactNestedObjectField? (field : String) (f : Json → Option Json) (obj : Json) :
+    Option Json := do
+  let child ← jsonObjField? obj field
+  let updated ← f child
+  pure <| obj.setObjVal! field updated
+
+private def compactStructuredSaveReceipt? (structured : Json) : Option Json :=
+  compactNestedObjectField? "sync" compactSyncDiagnosticsField? structured
+    <|> compactNestedObjectField? "saved"
+          (compactNestedObjectField? "sync" compactSyncDiagnosticsField?) structured
+    <|> compactNestedObjectField? "data"
+          (fun data =>
+            compactNestedObjectField? "saved"
+              (compactNestedObjectField? "sync" compactSyncDiagnosticsField?) data
+              <|> compactNestedObjectField? "sync" compactSyncDiagnosticsField? data)
+          structured
+
+private def compactSaveReceiptResponse? (response : Json) : Option Json := do
+  let result ← jsonObjField? response "result"
+  let structured ← jsonObjField? result "structuredContent"
+  let compactedStructured ← compactStructuredSaveReceipt? structured
+  let textContent := Json.arr #[Json.mkObj [
+    ("type", toJson "text"),
+    ("text", toJson (Beam.orderedJsonCompact compactedStructured))
+  ]]
+  let compactedResult :=
+    result
+      |>.setObjVal! "structuredContent" compactedStructured
+      |>.setObjVal! "content" textContent
+  pure <| response.setObjVal! "result" compactedResult
+
+/-- Extract bounded scalar evidence (`version`, `source_hash`, optional `closed`) from a committed
+save/close-save receipt so even a very long-path receipt that exceeds its 16 KiB pre-reserved slot
+under stdout saturation still delivers minimal checkpoint confirmation instead of bare `outputLimit`. -/
+private def committedSaveEvidence? (structured : Json) : Option (Nat × String × Option Bool) :=
+  let extract (saved : Json) (closed? : Option Bool) : Option (Nat × String × Option Bool) := do
+    let version ← (saved.getObjValAs? Nat "version").toOption
+    let sourceHash ← (saved.getObjValAs? String "source_hash").toOption
+    pure (version, sourceHash, closed?)
+  let topClosed? := (structured.getObjValAs? Bool "closed").toOption
+  extract structured none
+    <|> (jsonObjField? structured "saved" >>= fun saved => extract saved topClosed?)
+    <|> (jsonObjField? structured "data" >>= fun data =>
+          let dataClosed? := (data.getObjValAs? Bool "closed").toOption
+          jsonObjField? data "saved" >>= fun saved => extract saved dataClosed?)
+
+private def minimalCommittedSaveOutputLimit? (id : Json) (response : Json) : Option Json := do
+  let result ← jsonObjField? response "result"
+  let structured ← jsonObjField? result "structuredContent"
+  let (version, sourceHash, closed?) ← committedSaveEvidence? structured
+  let fields : List (String × Json) :=
+    [
+      ("operation_may_have_completed", toJson true),
+      ("committed", toJson true),
+      ("version", toJson version),
+      ("source_hash", toJson sourceHash)
+    ] ++
+    match closed? with
+    | some closed => [("closed", toJson closed)]
+    | none => []
+  pure <| errorResponse id { RpcError.outputLimit with data? := some (Json.mkObj fields) }
+
+private def respondWithinLimit (slot : Beam.Mcp.StdioOutput.Slot) (id : Json)
+    (response : Json) : IO Unit := do
+  match ← slot.respond (withDiagnosticOmissions response) (outgoingJsonLabel response) with
+  | .ok () => pure ()
+  | .error _ =>
+      if let some compact := compactSaveReceiptResponse? response then
+        if let .ok () ← slot.respond (withDiagnosticOmissions compact) (outgoingJsonLabel compact) then
+          return
+      if let some minimal := minimalCommittedSaveOutputLimit? id response then
+        if let .ok () ← slot.respond (withDiagnosticOmissions minimal) (outgoingJsonLabel minimal) then
+          return
+      -- This exact fixed envelope was checked before admission. Do not append counters or
+      -- optional fields here: an ID near the boundary must still get its reserved error.
+      let error := errorResponse id RpcError.outputLimit
+      match ← slot.respondReserved (fun _ => error) (outgoingJsonLabel error) with
+      | .ok () => pure ()
+      | .error _ => throw <| IO.userError "MCP reserved terminal-response invariant violated"
+
+private def Coordinator.finishDelivery (coordinator : Coordinator) (request : InFlightRequest)
+    (result? : Option (Except IO.Error Unit)) : IO Unit := do
+  try
+    let some result := result?
+      | throw <| IO.userError "MCP output delivery promise was dropped"
+    match result with
+    | .ok () => pure ()
+    | .error error => throw error
+  finally
+    coordinator.completeRequest request
+
+private def Coordinator.finishRequest
+    (coordinator : Coordinator)
+    (request : InFlightRequest)
+    (response : Json) : IO Unit := do
+  try
+    -- Execution has released its admission. Delivery retains no broker handle.
+    coordinator.finishExecution request
+    -- Routing retirement and terminal acceptance share the cancellation cutoff. The input reader
+    -- cannot route a cancellation through the gap or mistake a reused ID for this generation.
+    coordinator.routing.atomically do
+      let routing ← get
+      match routing.inFlight.get? request.id with
+      | some current =>
+          if current.brokerId == request.brokerId then
+            set { routing with inFlight := routing.inFlight.erase request.id }
+      | none => pure ()
+      request.state.atomically do
+        let current ← get
+        match current.phase with
+        | .queued | .executing =>
+            -- Queueing never waits for stdout or free capacity. Encoding is bounded by the slot.
+            respondWithinLimit request.output request.id response
+            set { current with phase := .completed }
+        | .clientCancelled =>
+            -- EOF cancels the output slot even for owned workers. A cancelled
+            -- slot cannot accept a response and must be released explicitly.
+            if coordinator.respondToCancellation && !routing.closing then
+              respondWithinLimit request.output request.id response
+            else
+              request.output.release
+            set { current with phase := .completed }
+        | .completed => pure ()
+    traceMcpSafely s!"terminal response ready id={request.id.label}"
+  catch error =>
+    coordinator.output.fail error
+    try coordinator.retireRequestId request
+    finally
+      coordinator.completeRequest request
+    throw error
+  finally
+    coordinator.finishExecution request
+  -- A short continuation retires delivery; pending replies need no dedicated waiting thread.
+  try
+    let _ ← IO.mapTask (fun result => do
+      try coordinator.finishDelivery request result
+      catch error => traceMcpSafely s!"request delivery failed id={request.id.label}: {error}")
+      request.output.deliveryTask
+    pure ()
+  catch error =>
+    coordinator.output.fail error
+    coordinator.completeRequest request
+    throw error
+
+/-- Own one registered request through execution cleanup and terminal delivery. -/
 private def Coordinator.runOwnedRequest
     (coordinator : Coordinator)
     (req : Request)
     (request : InFlightRequest)
-    (work : IO Json)
-    (after : IO Unit := pure ()) : IO Unit := do
+    (work : IO Json) : IO Unit := do
+  let response ←
+    try
+      work
+    catch e =>
+      traceMcpSafely s!"request work failed id={req.id.label}: {e.toString}"
+      pure <| errorResponse req.id (RpcError.internalError e.toString)
   try
-    let response ←
-      try
-        work
-      catch e =>
-        traceMcpSafely s!"request work failed id={req.id.label}: {e.toString}"
-        pure <| errorResponse req.id (RpcError.internalError e.toString)
-    try
-      coordinator.finishRequest request response
-    catch e =>
-      if !Beam.Mcp.Stdio.isClosedOutputError e then
-        traceMcpSafely s!"request completion failed id={req.id.label}: {e.toString}"
-    pure ()
-  finally
-    try
-      after
-    catch e =>
-      traceMcpSafely s!"request finalizer failed id={req.id.label}: {e.toString}"
+    coordinator.finishRequest request response
+  catch e =>
+    if !Beam.Mcp.Stdio.isClosedOutputError e then
+      traceMcpSafely s!"request completion failed id={req.id.label}: {e.toString}"
 
 /-- Project a worker or setup failure through the registered request's single completion path. -/
 private def Coordinator.failOwnedRequest
     (coordinator : Coordinator)
     (req : Request)
     (request : InFlightRequest)
-    (error : IO.Error)
-    (after : IO Unit := pure ()) : IO Unit := do
+    (error : IO.Error) : IO Unit := do
   traceMcpSafely s!"request work failed id={req.id.label}: {error.toString}"
   coordinator.runOwnedRequest req request
-    (pure <| errorResponse req.id (RpcError.internalError error.toString)) after
+    (pure <| errorResponse req.id (RpcError.internalError error.toString))
 
 /-- Transfer a registered request to a worker, or complete it synchronously if task startup fails. -/
 private def Coordinator.spawnOwnedRequest
     (coordinator : Coordinator)
     (req : Request)
     (request : InFlightRequest)
-    (work : IO Json)
-    (after : IO Unit := pure ()) : IO Unit := do
+    (work : IO Json) : IO Unit := do
   try
     let _ ← IO.asTask (prio := Task.Priority.dedicated) do
-      coordinator.runOwnedRequest req request work after
+      coordinator.runOwnedRequest req request work
     pure ()
   catch e =>
-    coordinator.failOwnedRequest req request e after
+    coordinator.failOwnedRequest req request e
 
 private def InFlightRequest.markClientCancelled
     (request : InFlightRequest) : IO (Bool × Option Beam.Broker.RequestHandle) := do
-  if request.cancellationPolicy == .nonCancellable then
-    return (false, none)
   request.state.atomically do
     let current ← get
     match current.phase with
-    | .active =>
+    | .queued =>
+        set { current with phase := .clientCancelled }
+        pure (true, none)
+    | .executing =>
+        if request.cancellationPolicy == .protectStarted then return (false, none)
         set { current with phase := .clientCancelled }
         pure (true, current.brokerRequest?)
-    | .clientCancelled | .completed =>
-        pure (false, none)
+    | .clientCancelled | .completed => pure (false, none)
 
-private def InFlightRequest.cancel (request : InFlightRequest) : IO Unit := do
+private def InFlightRequest.cancel (request : InFlightRequest) (keepResponse : Bool := false) :
+    IO Unit := do
   let (cancelled, brokerRequest?) ← request.markClientCancelled
   if cancelled then
+    request.clientCancelled.resolve ()
+    -- Owned pool workers keep the terminal slot to learn whether execution retained a handle.
+    unless keepResponse do request.output.cancel
     match brokerRequest? with
     | none => pure ()
     | some brokerRequest =>
@@ -377,7 +560,7 @@ private def Coordinator.cancelRequest
     pure <| (← get).inFlight.get? id
   match request? with
   | none => pure ()
-  | some request => request.cancel
+  | some request => request.cancel coordinator.respondToCancellation
 
 private def Coordinator.beginClosing
     (coordinator : Coordinator) : IO (Array InFlightRequest) := do
@@ -386,23 +569,25 @@ private def Coordinator.beginClosing
     let requests := routing.admitted.toList.map Prod.snd |>.toArray
     set { routing with closing := true }
     pure requests
-  for request in requests do
-    request.cancel
+  for request in requests do request.cancel
   pure requests
 
-private def awaitRequestDone (request : InFlightRequest) : IO Unit := do
-  awaitPromise s!"in-flight request {request.id.label}" request.done
-
-private def awaitRequests (requests : Array InFlightRequest) : IO Unit := do
-  for request in requests do
-    awaitRequestDone request
-
 private def Coordinator.closeTransport (coordinator : Coordinator) : IO Unit := do
+  let requests ← coordinator.beginClosing
+  -- Backend closure may be what releases outstanding execution; never join execution first.
   try
-    let requests ← coordinator.beginClosing
-    awaitRequests requests
-  finally
     coordinator.state.closeRuntime
+  finally
+    traceMcpSafely "runtime close finished"
+    try awaitExecutions requests
+    finally coordinator.output.finish
+
+private def Coordinator.sendUnowned (coordinator : Coordinator) (json : Json) : IO Unit := do
+  let id := (json.getObjVal? "id").toOption.getD Json.null
+  coordinator.validateReplyId id
+  -- This is the sole capacity wait. It runs on the reader, outside all coordinator locks.
+  let slot ← coordinator.output.reserveRejection
+  respondWithinLimit slot id json
 
 private def Coordinator.admitToolRequest
     (coordinator : Coordinator)
@@ -421,7 +606,13 @@ private def Coordinator.executeToolRequest
     (request : InFlightRequest)
     (initialProgress : Nat := 0) : IO Json := do
   let notifications : NotificationSink := {
-    send := fun json => request.sendIfActive coordinator.output json
+    send := request.notify
+    attachWorkspaceOutput? := some fun context => do
+      if !(← request.isActive) then
+        return .error <| RpcError.invalidRequest "request was cancelled before execution"
+      match ← request.output.attachWorkspaceOutput context with
+      | some buffer => pure <| .ok buffer
+      | none => pure <| .error RpcError.serverBusy
   }
   match ← Internal.handleToolCall
       coordinator.state
@@ -432,7 +623,8 @@ private def Coordinator.executeToolRequest
       admitted
       parsedParams
       notifications
-      initialProgress with
+      initialProgress
+      (isCancelled := do return !(← request.isActive)) with
   | .ok result => pure <| successResponseForEra admitted.era req.id result
   | .error err => pure <| errorResponse req.id err
 
@@ -443,10 +635,11 @@ private def Coordinator.toolRequestResponse
     (admitted : AdmittedRequestContext)
     (parsedParams : Except String CallToolParams)
     (request : InFlightRequest)
-    (barrier? : Option (IO.Promise Unit))
+    (barrier? : Option InFlightRequest)
     (initialProgress : Nat := 0) : IO Json := do
-  awaitControlBarrier barrier?
-  if ← request.isActive then
+  if let some barrier := barrier? then barrier.awaitExecution
+  if ← coordinator.startExecution request then
+    traceMcpSafely s!"request execution started id={req.id.label}"
     coordinator.executeToolRequest opts req admitted parsedParams request initialProgress
   else
     pure <| errorResponse req.id <|
@@ -466,6 +659,7 @@ private def Coordinator.spawnToolRequest
     (req : Request)
     (evidence : RequestProtocolEvidence)
     (parsedParams : Except String CallToolParams)
+    (requestClass : Admission.RequestClass)
     (request : InFlightRequest) : IO Unit := do
   let admission ←
     try
@@ -481,12 +675,13 @@ private def Coordinator.spawnToolRequest
         return
   let barrier? ←
     try
-      coordinator.currentControlBarrier?
+      -- Observation never touches a workspace runtime, so workspace control does not fence it.
+      if requestClass == .observation then pure none else coordinator.currentControlBarrier?
     catch e =>
       coordinator.failOwnedRequest req request e
       return
-  coordinator.spawnOwnedRequest req request <|
-    coordinator.toolRequestResponse opts req admitted parsedParams request barrier?
+  coordinator.spawnOwnedRequest req request
+    (coordinator.toolRequestResponse opts req admitted parsedParams request barrier?)
 
 private def Coordinator.handleControlToolRequest
     (coordinator : Coordinator)
@@ -504,7 +699,7 @@ private def Coordinator.handleControlToolRequest
   match admission with
   | .error response => coordinator.runOwnedRequest req request (pure response)
   | .ok admitted =>
-      let fence ←
+      let priorRequests ←
         try
           coordinator.pushControlBarrier request
         catch e =>
@@ -512,7 +707,7 @@ private def Coordinator.handleControlToolRequest
           return
       let work : IO Json := do
         let notifications : NotificationSink := {
-          send := fun json => request.sendIfActive coordinator.output json
+          send := request.notify
         }
         let reporter? ←
           match parsedParams with
@@ -521,10 +716,10 @@ private def Coordinator.handleControlToolRequest
                 coordinator.state req.id admitted params notifications
           | .error _ => pure none
         let run (initialProgress : Nat) : IO Json := do
-          -- A control operation is a full stream-order fence: work admitted before it drains,
-          -- while work admitted afterward waits on `done`.
-          awaitRequests fence.priorRequests
-          coordinator.toolRequestResponse opts req admitted parsedParams request fence.previous?
+          -- Only unfinished, uncancelled execution and cleanup fence a drop. Output cannot delay
+          -- later work. startExecution atomically rejects queued work after EOF or cancellation.
+          for prior in priorRequests do prior.awaitDropFence
+          coordinator.toolRequestResponse opts req admitted parsedParams request none
             initialProgress
         match reporter? with
         | none => run 0
@@ -533,31 +728,26 @@ private def Coordinator.handleControlToolRequest
               run reporter.initialProgress
             finally
               finishReporterSafely req reporter.finish
-      coordinator.spawnOwnedRequest req request work (resolvePromise fence.done)
-
-private def isWorkspaceControl : Except String CallToolParams → Bool
-  | .ok params => params.name == .leanDropWorkspace
-  | .error _ => false
+      coordinator.spawnOwnedRequest req request work
 
 private def Coordinator.reserveRequestId
     (coordinator : Coordinator)
     (id : RequestId)
-    (cancellationPolicy : ClientCancellationPolicy) : IO (Option InFlightRequest) := do
-  match ← coordinator.registerRequest id cancellationPolicy with
+    (cancellationPolicy : ClientCancellationPolicy)
+    (requestClass : Admission.RequestClass)
+    (reservedBytes? : Option Nat := none) : IO (Option InFlightRequest) := do
+  match ← coordinator.registerRequest id cancellationPolicy requestClass reservedBytes? with
   | .ok request => pure <| some request
   | .error .duplicate =>
       Internal.traceMcp s!"ignoring duplicate active request id={id.label}"
       pure none
   | .error .closing =>
-      coordinator.output.send <| errorResponse id <|
+      coordinator.sendUnowned <| errorResponse id <|
         RpcError.invalidRequest "MCP server is shutting down"
       pure none
-
-private def Coordinator.reserveRequest
-    (coordinator : Coordinator)
-    (req : Request)
-    (cancellationPolicy : ClientCancellationPolicy) : IO (Option InFlightRequest) :=
-  coordinator.reserveRequestId req.id cancellationPolicy
+  | .error .busy =>
+      coordinator.sendUnowned <| errorResponse id RpcError.serverBusy
+      pure none
 
 private def Coordinator.handleInvalidMessage
     (coordinator : Coordinator)
@@ -566,9 +756,9 @@ private def Coordinator.handleInvalidMessage
   let invalidRequest := RpcError.invalidRequest message
   match RequestId.fromEnvelope? json with
   | none =>
-      coordinator.output.send <| errorResponse Json.null invalidRequest
+      coordinator.sendUnowned <| errorResponse Json.null invalidRequest
   | some id =>
-      let some request ← coordinator.reserveRequestId id .nonCancellable
+      let some request ← coordinator.reserveRequestId id .protectStarted .ordinary
         | return
       coordinator.finishRequest request <| errorResponse id invalidRequest
 
@@ -592,12 +782,24 @@ private def Coordinator.handleIncoming
   | .request req =>
       let parsedToolParams? :=
         if req.method == "tools/call" then some <| parseCallToolParams req.params? else none
+      let tool? := parsedToolParams?.bind fun parsed =>
+        match parsed.toOption with
+        | some params => if opts.toolset.contains params.name then some params.name else none
+        | none => none
+      let requestClass := Admission.classify req.method tool?
+      -- Cancellation protection is independent of the admission class: non-tool requests such as
+      -- `ping` stay protected once started, while observational tool calls stay cooperative.
       let cancellationPolicy :=
         match parsedToolParams? with
-        | some parsedParams =>
-            if isWorkspaceControl parsedParams then .nonCancellable else .cooperative
-        | none => .nonCancellable
-      let some request ← coordinator.reserveRequest req cancellationPolicy
+        | some _ =>
+            if requestClass == .workspaceControl then .protectStarted else .cooperative
+        | none => .protectStarted
+      let reservedBytes? :=
+        match tool? with
+        | some (.leanOperation .save) | some (.leanOperation .closeSave) =>
+            some coordinator.output.saveReceiptReserveBytes
+        | _ => none
+      let some request ← coordinator.reserveRequestId req.id cancellationPolicy requestClass reservedBytes?
         | return
       let evidence ←
         match req.protocolEvidence with
@@ -607,16 +809,16 @@ private def Coordinator.handleIncoming
             return
       match parsedToolParams? with
       | some parsedParams =>
-        if isWorkspaceControl parsedParams then
+        if requestClass == .workspaceControl then
           coordinator.handleControlToolRequest opts req evidence parsedParams request
         else
-          coordinator.spawnToolRequest opts req evidence parsedParams request
+          coordinator.spawnToolRequest opts req evidence parsedParams requestClass request
         pure ()
       | none =>
         let response ←
           try
             Internal.handleRequestForProtocol coordinator.state opts req evidence {
-              send := coordinator.output.send
+              send := request.notify
             }
           catch e =>
             pure <| errorResponse req.id (RpcError.internalError e.toString)
@@ -624,50 +826,47 @@ private def Coordinator.handleIncoming
   | .notification notification =>
       coordinator.handleNotification notification
 
-partial def runStdio (opts : Options) : IO Unit := do
+partial def runStdio (opts : Options) (limits : Admission.Limits := {})
+    (respondToCancellation : Bool := false) : IO Unit := do
   let stdin ← IO.getStdin
-  let coordinator ← Coordinator.create opts.respondToCancellation
+  let coordinator ← Coordinator.create limits respondToCancellation
+  let readerDone : IO.Promise (Except IO.Error Unit) ← IO.Promise.new
   let rec loop : IO Unit := do
     let input ← stdin.getLine
-    if input.isEmpty then
-      pure ()
-    else
-      let line := Beam.Mcp.Stdio.stripLineEnding input
-      match Json.parse line with
-      | .error err =>
-          coordinator.output.send <| errorResponse Json.null (RpcError.parseError err)
-      | .ok json =>
-          match Incoming.fromJson? json with
-          | .ok incoming => coordinator.handleIncoming opts incoming
-          | .error err => coordinator.handleInvalidMessage json err
-      loop
-  try
+    if input.isEmpty then return
+    if ← coordinator.routing.atomically (do return (← get).closing) then return
+    let line := Beam.Mcp.Stdio.stripLineEnding input
+    match Json.parse line with
+    | .error err => coordinator.sendUnowned <| errorResponse Json.null (RpcError.parseError err)
+    | .ok json =>
+        match Incoming.fromJson? json with
+        | .ok incoming => coordinator.handleIncoming opts incoming
+        | .error err => coordinator.handleInvalidMessage json err
     loop
-  catch e =>
-    if Beam.Mcp.Stdio.isClosedOutputError e then
-      pure ()
-    else
-      throw e
+  try
+    let _ ← IO.asTask (prio := Task.Priority.dedicated) do
+      let result ← try loop; pure (.ok ()) catch error => pure (.error error)
+      readerDone.resolve result
+    -- Failure reaches the session owner even if stdin and stdout are both blocked.
+    let outcome ← IO.waitAny [
+      readerDone.result?,
+      coordinator.output.outcomeTask
+    ]
+    match outcome with
+    | some (.ok ()) => pure ()
+    | some (.error error) =>
+        coordinator.output.fail error
+        if !Beam.Mcp.Stdio.isClosedOutputError error then throw error
+    | none => throw <| IO.userError "MCP transport completion promise was dropped"
   finally
     coordinator.closeTransport
-
-def main (args : List String) : IO Unit := do
-  let opts ←
-    match Beam.Mcp.parseOptions {} args with
-    | .ok opts => pure opts
-    | .error err => throw <| IO.userError err
-  if opts.showVersion then
-    IO.println (← Internal.serverVersionText opts)
-    return
-  match opts.selfCheckPath? with
-  | some path =>
-      SelfCheck.run {
-        leanCmd? := opts.leanCmd?
-        leanPlugin? := opts.leanPlugin?
-        beamCli? := opts.beamCli?
-        respondToCancellation := opts.respondToCancellation
-      } path
-  | none =>
-      runStdio opts
+  -- Orderly EOF may drain accepted responses after backend cleanup. Logical failure remains
+  -- independently observable if a physical write is stuck; never join that writer on failure.
+  let some result ← IO.wait coordinator.output.outcomeTask
+    | throw <| IO.userError "MCP writer completion promise was dropped"
+  match result with
+  | .ok () => pure ()
+  | .error error =>
+      if !Beam.Mcp.Stdio.isClosedOutputError error then throw error
 
 end Beam.Mcp.Server

@@ -41,26 +41,29 @@ structure Binding where
   snapshot : String
   binding : String
   inputsFile : String
+  latestChangeNs : Nat
   inputs : Std.TreeMap String InputStamp := {}
   deriving Inhabited
 
 instance : FromJson Binding where
   fromJson? j := do
-    closed j ["root", "host", "port", "snapshot", "binding", "inputs"]
+    closed j ["root", "host", "port", "snapshot", "binding", "inputs", "latestChangeNs"]
     let root ← j.getObjValAs? String "root"
     let host ← j.getObjValAs? String "host"
     let port ← j.getObjValAs? Nat "port"
     let snapshot ← j.getObjValAs? String "snapshot"
     let binding ← j.getObjValAs? String "binding"
     let inputsFile ← j.getObjValAs? String "inputs"
+    let latestChangeNs ← j.getObjValAs? Nat "latestChangeNs"
     unless (System.FilePath.mk root).isAbsolute && !host.isEmpty && port > 0 && port < 65536 &&
         !snapshot.isEmpty && !binding.isEmpty && !inputsFile.isEmpty &&
         !(System.FilePath.mk inputsFile).isAbsolute && !(inputsFile.splitOn "/").contains ".." do
       throw "invalid pool binding"
-    pure { root, host, port := port.toUInt16, snapshot, binding, inputsFile }
+    pure { root, host, port := port.toUInt16, snapshot, binding, inputsFile, latestChangeNs }
 
-private def readBindings : IO (Except String (Array Binding)) := do
-  let some file ← IO.getEnv "BEAM_LEAN_POOL_CONFIG" | return .ok #[]
+private initialize configFile? : Option String ← IO.getEnv "BEAM_LEAN_POOL_CONFIG"
+
+private def readBindings (file : String) : IO (Except String (Array Binding)) := do
   try
     let metadata ← (System.FilePath.mk file).metadata
     if metadata.byteSize.toNat > 32 * 1024 * 1024 then
@@ -69,7 +72,8 @@ private def readBindings : IO (Except String (Array Binding)) := do
     pure <| do
       let json ← Json.parse text
       closed json ["schema", "bindings"]
-      unless (← json.getObjValAs? Nat "schema") == 2 do throw "unsupported pool configuration; attach again"
+      unless (← json.getObjValAs? Nat "schema") == 3 do
+        throw "unsupported pool configuration; attach to a new config path"
       let bindings ← json.getObjValAs? (Array Binding) "bindings"
       unless (bindings.toList.map (·.root)).eraseDups.length == bindings.size do
         throw "duplicate pool workspace binding"
@@ -95,9 +99,10 @@ private def readInputs (file : String) : IO (Except String (Std.TreeMap String I
 
 -- Configuration is an operator setting frozen for the process lifetime, not a request argument.
 def bindingFor (root : System.FilePath) : IO (Except ResponseFailure (Option Binding)) := do
+  let some file := configFile? | return .ok none
   let bindings ← bindingsCache.atomically do
     if let some cached ← get then return cached
-    let loaded ← readBindings
+    let loaded ← readBindings file
     set (some loaded)
     return loaded
   match bindings with
@@ -214,7 +219,7 @@ where
 
 -- A native socket per admitted request gives existing broker cancellation an exact remote lifetime.
 -- No Python helper process is launched in the query path.
-def request (binding : Binding) (op : String) (args : Json)
+private def request (binding : Binding) (op : String) (args : Json)
     (cancelRef? : Option (IO.Ref Bool) := none)
     (timeoutMs : Nat := 120000) : IO (Except ResponseFailure Json) := do
   let socket ← Std.Internal.UV.TCP.Socket.new
@@ -272,7 +277,6 @@ private def projectCache (binding : Binding) : IO (Std.Mutex ProjectState) :=
 
 structure ProjectRevision where
   id : String
-  sequence : Nat
 
 private def uploadFile (binding : Binding) (group : String) (input : InputStamp)
     (cancelRef? : Option (IO.Ref Bool)) : Action String := do
@@ -314,7 +318,13 @@ private def prepareProjectState (binding : Binding) (group : String) (old : Proj
     let forced := if old.dirty && old.inputs?.isSome then forced.insert "*" else forced
     for (path, input) in current.toList do
       if (previous.get? path).any (·.sameMetadata input) &&
-          !forced.contains path && !forced.contains "*" then continue
+          !forced.contains path && !forced.contains "*" then
+        -- The watcher cannot report edits between attachment and its first scan.
+        if old.inputs?.isSome then continue
+        if (← liftIO <| Files.changeTimeNs (root / path).toString) <= binding.latestChangeNs then continue
+      if Files.configurationFile path && !baseline.contains path then
+        throw <| responseFailureFor .contentModified
+          s!"project configuration added: {path}; prepare the new environment and restart Beam"
       let digest ← uploadFile binding group input cancelRef?
       if let some base := baseline.get? path then
         if digest == base.digest then
@@ -354,7 +364,7 @@ private def prepareProjectState (binding : Binding) (group : String) (old : Proj
   if let some watch := state.watch? then
     unless (← liftIO <| Files.changed watch).isEmpty do
       throw <| responseFailureFor .contentModified "project changed before pool execution"
-  return (state, { id, sequence := state.sequence })
+  return (state, { id })
 
 def prepareProject (binding : Binding) (group : String) (cancelRef? : Option (IO.Ref Bool)) :
     IO (Except ResponseFailure ProjectRevision) := do
@@ -372,34 +382,91 @@ def prepareProject (binding : Binding) (group : String) (cancelRef? : Option (IO
     catch error =>
       return .error <| responseFailureFor .contentModified s!"cannot prepare pool project: {error}"
 
-def projectUnchanged (binding : Binding) (revision : ProjectRevision) :
-    IO (Except ResponseFailure Unit) := do
-  let cache ← projectCache binding
-  cache.atomically do
-    let state ← get
-    let changed ← match state.watch? with
-      | some watch => Files.changed watch
-      | none => pure #["*"]
-    unless changed.isEmpty do set { state with dirty := true }
-    if state.dirty || state.sequence != revision.sequence || !changed.isEmpty then
-      return .error <| responseFailureFor .contentModified "project changed during pool execution"
-    return .ok ()
+private def optionalString? (j : Json) (name : String) : Except String (Option String) :=
+  match j.getObjVal? name with
+  | .ok .null | .error _ => pure none
+  | .ok value => some <$> fromJson? value
 
--- Convert the closed MCP result to the existing broker/LSP result field names exactly once.
-def result (reply : Json) : Except ResponseFailure Json := do
-  let decoded : Except String Json := do
+-- Workers return MCP projections (`Beam.Output`): snake_case goals and an opaque `next_handle`
+-- that the gateway already replaced with its lease id. Decode them once into broker/LSP types.
+private def decodeHyp (j : Json) : Except String Beam.LSP.Lib.GoalHyp := do
+  pure {
+    names := ← j.getObjValAs? (Array String) "names"
+    type := ← j.getObjValAs? String "type"
+    value? := ← optionalString? j "value"
+  }
+
+private def decodeGoal (j : Json) : Except String Beam.LSP.Lib.Goal := do
+  let hyps ← (← j.getObjValAs? (Array Json) "hyps").mapM decodeHyp
+  pure {
+    userName? := ← optionalString? j "user_name"
+    goalPrefix := (← optionalString? j "goal_prefix").getD "⊢ "
+    target := ← j.getObjValAs? String "target"
+    hyps
+  }
+
+private def decodeProofState? (r : Json) : Except String (Option Beam.LSP.Lib.ProofState) := do
+  match r.getObjVal? "proof_state" with
+  | .ok .null | .error _ => pure none
+  | .ok state => pure <| some { goals := ← (← state.getObjValAs? (Array Json) "goals").mapM decodeGoal }
+
+structure ProbeResult where
+  result : Beam.LSP.RunAt.Result
+  handle? : Option String
+  /-- Worker profiles have public, rounded timings. Beam.Output decodes this
+      projection separately from the raw LSP measurements. -/
+  profile? : Option Json
+
+def ProbeResult.brokerJson (probe : ProbeResult) (wrappedHandle? : Option Json) : Json := Id.run do
+  let mut result := toJson probe.result
+  if let some profile := probe.profile? then
+    result := result.setObjVal! "poolProfile" profile
+  if let some handle := wrappedHandle? then
+    result := result.setObjVal! "handle" handle
+  return result
+
+private def decodeProbe (reply : Json) : Except ResponseFailure ProbeResult := do
+  let decoded : Except String ProbeResult := do
     let r ← reply.getObjVal? "result"
     let success ← r.getObjValAs? Bool "success"
     let messages ← r.getObjValAs? (Array Beam.LSP.RunAt.Message) "messages"
     let traces ← r.getObjValAs? (Array String) "traces"
-    let proofState? ← r.getObjValAs? (Option Beam.LSP.Lib.ProofState) "proof_state"
-    let handle? ← r.getObjValAs? (Option String) "next_handle"
-    let result := toJson ({ success, messages, traces, proofState? } : Beam.LSP.RunAt.Result)
-    pure <| match handle? with
-      | some handle => result.setObjVal! "handle" (toJson handle)
-      | none => result
+    let proofState? ← decodeProofState? r
+    let handle? ← optionalString? r "next_handle"
+    pure { result := { success, messages, traces, proofState? }, handle?
+           profile? := (r.getObjVal? "profile").toOption }
   match decoded with
   | .ok value => pure value
   | .error message => throw <| responseFailureFor .internalError s!"invalid pool result: {message}"
+
+def Binding.runAt (binding : Binding) (group : String) (revision : ProjectRevision)
+    (path source : String) (probe : RunAtRequest) (cancelRef? : Option (IO.Ref Bool)) :
+    IO (Except ResponseFailure ProbeResult) := do
+  let reply ← request binding "runAt" (Json.mkObj [
+    ("group", toJson group), ("revision", toJson revision.id),
+    ("snapshot", toJson binding.snapshot), ("path", toJson path),
+    ("line", toJson probe.line), ("character", toJson probe.character),
+    ("text", toJson probe.text), ("source", toJson source),
+    ("profile", toJson (probe.profile?.getD false)),
+    ("store", toJson (probe.storeHandle?.getD false))]) cancelRef?
+  return reply.bind decodeProbe
+
+def Binding.runWith (binding : Binding) (group id source : String)
+    (probe : RunWithRequest) (cancelRef? : Option (IO.Ref Bool)) :
+    IO (Except ResponseFailure ProbeResult) := do
+  let reply ← request binding "runWith" (Json.mkObj [
+    ("group", toJson group), ("handle", toJson id), ("source", toJson source),
+    ("text", toJson probe.text), ("linear", toJson (probe.linear?.getD false)),
+    ("profile", toJson (probe.profile?.getD false))]) cancelRef?
+  return reply.bind decodeProbe
+
+def Binding.release (binding : Binding) (group id : String)
+    (cancelRef? : Option (IO.Ref Bool)) (timeoutMs : Nat := 120000) :
+    IO (Except ResponseFailure Json) := do
+  let reply ← request binding "release"
+    (Json.mkObj [("group", toJson group), ("handle", toJson id)]) cancelRef? timeoutMs
+  return reply.bind fun response =>
+    (response.getObjVal? "result").mapError fun _ =>
+      responseFailureFor .internalError "pool release lacks result"
 
 end Beam.Broker.Pool

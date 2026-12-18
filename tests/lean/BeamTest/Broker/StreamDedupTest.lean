@@ -6,6 +6,7 @@ Author: Emilio J. Gallego Arias
 
 import Beam.Broker.Protocol
 import Beam.Broker.Server
+import BeamTest.Broker.DocumentFixture
 import Lean
 
 open Lean
@@ -96,16 +97,15 @@ private def fakeTrackedSession (root transcript : System.FilePath) : IO Beam.Bro
     args := #["-lc", s!"cat {transcript}; sleep 1"]
     cwd := root.toString
   }
-  let pending ← Std.Mutex.new ({} : Std.TreeMap Lean.JsonRpc.RequestID Beam.Broker.PendingRequest)
+  let pending ← Beam.Broker.PendingRequestStore.create
   let stderrCapture ← Beam.Broker.startBackendStderrCapture proc.stderr
   let session : Beam.Broker.Session := {
     workspaceId := fixtureWorkspaceId
     workspaceGeneration := 1
-    backend := .lean
     root
     epoch := 1
     sessionToken := "fake-tracked-session"
-    proc
+    proc := ← Beam.Broker.BackendProcess.create proc.pid proc.tryWait proc.kill
     stdin := IO.FS.Stream.ofHandle proc.stdin
     stdout := IO.FS.Stream.ofHandle proc.stdout
     stderrCapture
@@ -127,26 +127,21 @@ private def fakeSessionWithSyncedDoc
     (root path transcript : System.FilePath)
     (version : Nat := 1) : IO Beam.Broker.Session := do
   let proc ← fakeOneRequestProcess root transcript
-  let pending ← Std.Mutex.new ({} : Std.TreeMap Lean.JsonRpc.RequestID Beam.Broker.PendingRequest)
+  let pending ← Beam.Broker.PendingRequestStore.create
   let stderrCapture ← Beam.Broker.startBackendStderrCapture proc.stderr
   let text ← IO.FS.readFile path
   let textMTime ← Lake.getFileMTime path
   let uri := Beam.Broker.sessionUri path
-  let docs := ({} : Std.TreeMap String Beam.Broker.DocState).insert uri {
-    version
-    textHash := hash text
-    textTraceHash := Lake.Hash.ofText text
-    textMTime
-    syncSnapshotSeq := 1
-  }
+  let snapshot := Beam.Broker.DocumentState.FileSnapshot.ofText text textMTime (readSeq := 1)
+  let docs := ({} : Std.TreeMap String Beam.Broker.DocState).insert uri
+    (← DocumentFixture.accepted snapshot version)
   let session : Beam.Broker.Session := {
     workspaceId := fixtureWorkspaceId
     workspaceGeneration := 1
-    backend := .lean
     root
     epoch := 1
     sessionToken := "fake-run-at-session"
-    proc
+    proc := ← Beam.Broker.BackendProcess.create proc.pid proc.tryWait proc.kill
     stdin := IO.FS.Stream.ofHandle proc.stdin
     stdout := IO.FS.Stream.ofHandle proc.stdout
     stderrCapture
@@ -214,11 +209,7 @@ def checkRunAtStreamsSetupDiagnostics : IO Unit := do
         s!"expected run_at setup diagnostics to stay informational and relative, got {(toJson streamed).compress}"
   finally
     try
-      session.proc.kill
-    catch _ =>
-      pure ()
-    try
-      discard <| session.proc.tryWait
+      discard <| session.proc.terminate 1000
     catch _ =>
       pure ()
     try
@@ -272,11 +263,7 @@ def check : IO Unit := do
       throw <| IO.userError s!"expected final tracked diagnostics snapshot to keep both warnings, got {(toJson diagnostics).compress}"
   finally
     try
-      session.proc.kill
-    catch _ =>
-      pure ()
-    try
-      discard <| session.proc.tryWait
+      discard <| session.proc.terminate 1000
     catch _ =>
       pure ()
 

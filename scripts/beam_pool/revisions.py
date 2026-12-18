@@ -9,7 +9,18 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .protocol import Failure, boolean, canonical, fields, input_file, natural, relative_path, source_file, string
+from .protocol import (
+    CONFIG_FILES,
+    Failure,
+    boolean,
+    canonical,
+    fields,
+    input_file,
+    natural,
+    relative_path,
+    source_file,
+    string,
+)
 
 CHUNK_SIZE = 64 * 1024
 
@@ -144,6 +155,8 @@ class Revisions:
             relative_path(path)
             if not input_file(path):
                 raise Failure("invalidParams", "file is not a Lean project input")
+            if Path(path).name in CONFIG_FILES:
+                raise Failure("contentModified", "changing project configuration requires a new attachment")
             if digest is not None:
                 if not isinstance(digest, str):
                     raise Failure("invalidParams", "invalid file digest")

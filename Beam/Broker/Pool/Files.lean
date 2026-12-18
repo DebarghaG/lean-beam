@@ -18,6 +18,9 @@ def Stamp.sameMetadata (a b : Stamp) : Bool :=
 private opaque WatchImpl : NonemptyType
 def Watch := WatchImpl.type
 
+@[extern "lean_beam_pool_change_time_ns"]
+opaque changeTimeNs (path : @& String) : IO Nat
+
 @[extern "lean_beam_pool_watch_new"]
 opaque watchNew : IO Watch
 
@@ -28,7 +31,9 @@ private opaque watchAdd (watch : @& Watch) (path relative : @& String) : IO Unit
 private opaque watchRead (watch : @& Watch) : IO (Array String)
 
 def excluded (name : String) : Bool :=
-  [".git", ".beam", ".codex-worktrees", "__pycache__", "node_modules", ".venv"].contains name
+  -- Keep the attachment and revision scans in sync with scripts/beam_pool/protocol.py.
+  [".git", ".beam", ".worktrees", ".codex-worktrees", ".claude", ".codex",
+   "__pycache__", "node_modules", ".venv"].contains name
 
 def inputFile (path : String) : Bool :=
   let name := (System.FilePath.mk path).fileName.getD ""

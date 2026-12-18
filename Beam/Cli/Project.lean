@@ -7,10 +7,10 @@ Author: Emilio J. Gallego Arias
 import Lean
 import Beam.Broker.Protocol
 import Beam.Cli.Args
-import Beam.Cli.RuntimeBundle
 import Beam.Lean.Workspace
 import Beam.Path
 import Beam.Project
+import Beam.Daemon.Paths
 import Beam.System
 
 open Lean
@@ -19,113 +19,63 @@ namespace Beam.Cli
 
 open Beam.Broker
 
-partial def climbParents (path : System.FilePath) (count : Nat) : System.FilePath :=
-  match count with
-  | 0 => path
-  | n + 1 => climbParents (path.parent.getD path) n
-
-def beamHome : IO System.FilePath := do
-  match ← IO.getEnv "BEAM_HOME" with
-  | some root =>
-      Beam.resolveExistingPath <| System.FilePath.mk root
-  | none =>
-      let app ← IO.appPath
-      Beam.resolveExistingPath <| climbParents app 4
-
 abbrev hasLeanProject := Beam.Project.hasLeanProject
 
-abbrev hasRocqProject := Beam.Project.hasRocqProject
-
-def requireLeanProjectRoot (root : System.FilePath) : IO System.FilePath := do
+def requireLeanProjectRoot (root : System.FilePath) : CliM System.FilePath := do
   match ← Beam.Lean.Workspace.resolveCliRoot root.toString with
   | .ok root => pure root
-  | .error err => throw <| IO.userError err.message
+  | .error err => throw <| CliFailure.usage err.message
 
-partial def findRootUpwards (start : System.FilePath) (backend : Backend) : IO (Option System.FilePath) := do
+partial def findRootUpwards (start : System.FilePath) : IO (Option System.FilePath) := do
   let dir ← Beam.resolveExistingPath start
   let rec loop (dir : System.FilePath) : IO (Option System.FilePath) := do
-    let found ←
-      match backend with
-      | .lean => hasLeanProject dir
-      | .rocq => hasRocqProject dir
+    let found ← hasLeanProject dir
     if found then
       pure (some dir)
-    else if dir == System.FilePath.mk "/" then
-      pure none
     else
-      loop (dir.parent.getD dir)
+      match dir.parent with
+      | none => pure none
+      | some parent => loop parent
   loop dir
 
-def projectRoot (opts : CliOptions) (backend : Backend) : IO System.FilePath := do
-  match opts.explicitRoot? with
-  | some root =>
-      match backend with
-      | .lean => requireLeanProjectRoot root
-      | .rocq => pure root
-  | none =>
-      match ← findRootUpwards (System.FilePath.mk ".") backend with
-      | some root =>
-          match backend with
-          | .lean => requireLeanProjectRoot root
-          | .rocq => pure root
-      | none =>
-          let backendName := match backend with | .lean => "lean" | .rocq => "rocq"
-          throw <| IO.userError s!"could not infer {backendName} project root; use --root PATH"
+/-- Reject unsafe selected session leaves without creating or repairing them. -/
+private def validateSessionSelection (opts : CliOptions) (root : System.FilePath) : CliM System.FilePath := do
+  if opts.explicitControlDir?.isNone then
+    if let some base ← IO.getEnv "BEAM_SESSION_ROOT" then
+      unless (System.FilePath.mk base).isAbsolute do
+        throw <| .argument "BEAM_SESSION_ROOT" base
+          (fun preview => s!"BEAM_SESSION_ROOT must be an absolute path, got '{preview}'")
+  let dir ← Beam.Daemon.controlDirFor root opts.explicitControlDir?
+  match ← Beam.observePrivateDir dir with
+  | .absent | .privateDir => pure root
+  | observation =>
+      throw <| .setup s!"unsafe Beam session directory {dir}: {observation.problem.getD "invalid directory"}; select a dedicated private directory; Beam does not change ownership or permissions on existing paths"
 
-def inferProjectRootAny (start : System.FilePath) : IO System.FilePath := do
-  let leanRoot? ← findRootUpwards start .lean
-  let rocqRoot? ← findRootUpwards start .rocq
-  match leanRoot?, rocqRoot? with
-  | none, none =>
-      throw <| IO.userError "could not infer project root; use --root PATH"
-  | some root, none | none, some root =>
-      pure root
-  | some leanRoot, some rocqRoot =>
-      if ← Beam.sameFilePath leanRoot rocqRoot then
-        pure leanRoot
-      else
-        throw <| IO.userError <|
-          "project root is ambiguous; found both " ++
-          s!"Lean root {leanRoot} and Rocq root {rocqRoot}; use --root PATH"
+def projectRoot (opts : CliOptions) : CliM System.FilePath := do
+  let root ← match opts.explicitRoot? with
+    | some root => requireLeanProjectRoot root
+    | none =>
+        match ← findRootUpwards (System.FilePath.mk ".") with
+        | some root => requireLeanProjectRoot root
+        | none => throw <| CliFailure.usage "could not infer lean project root; use --root PATH"
+  validateSessionSelection opts root
 
-def projectRootAny (opts : CliOptions) : IO System.FilePath := do
-  match opts.explicitRoot? with
+def inferInspectionRoot (start : System.FilePath) : CliM System.FilePath := do
+  match ← findRootUpwards start with
   | some root => pure root
-  | none => inferProjectRootAny (System.FilePath.mk ".")
+  | none => throw <| CliFailure.usage "could not infer project root; use --root PATH"
 
-def explicitProjectRoot (opts : CliOptions) (action : String) : IO System.FilePath := do
+/-- Select an inspection root, retaining explicit roots after Lean project markers disappear. -/
+def inspectionRoot (opts : CliOptions) : CliM System.FilePath := do
+  let root ← match opts.explicitRoot? with
+    | some root => pure root
+    | none => inferInspectionRoot (System.FilePath.mk ".")
+  validateSessionSelection opts root
+
+def explicitProjectRoot (opts : CliOptions) (action : String) : CliM System.FilePath := do
   match opts.explicitRoot? with
-  | some root => pure root
+  | some root => validateSessionSelection opts root
   | none =>
-      throw <| IO.userError s!"{action} requires an explicit --root PATH"
-
-def leanToolchain (root : System.FilePath) : IO String := do
-  let path := root / "lean-toolchain"
-  unless ← path.pathExists do
-    throw <| IO.userError s!"missing lean-toolchain in {root}"
-  pure <| Beam.trimLine (← IO.FS.readFile path)
-
-def leanBin (root : System.FilePath) : IO String :=
-  Beam.readCmdTrim "elan" #["which", "lean"] (some root)
-
-def rocqCandidates (root : System.FilePath) : List System.FilePath :=
-  [root / "_opam" / "bin" / "coq-lsp", root / "_opam" / "_opam" / "bin" / "coq-lsp"]
-
-def maybeRocqCmd (root : System.FilePath) : IO (Option String) := do
-  for candidate in rocqCandidates root do
-    if ← candidate.pathExists then
-      return some candidate.toString
-  match ← IO.getEnv "BEAM_ROCQ_CMD" with
-  | some cmd => pure (some cmd)
-  | none =>
-      if ← Beam.commandAvailable "coq-lsp" then
-        pure (some "coq-lsp")
-      else
-        pure none
-
-def rocqCmd (root : System.FilePath) : IO String := do
-  match ← maybeRocqCmd root with
-  | some cmd => pure cmd
-  | none => throw <| IO.userError s!"could not find coq-lsp for {root}"
+      throw <| CliFailure.usage s!"{action} requires an explicit --root PATH"
 
 end Beam.Cli

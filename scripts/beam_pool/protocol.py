@@ -12,13 +12,15 @@ MAX_FRAME = 4 * 1024 * 1024
 MAX_TEXT = 128 * 1024
 INPUT_SUFFIXES = {".lean", ".olean", ".server", ".private", ".ir", ".sig", ".so", ".dylib", ".dll",
                   ".ilean", ".trace", ".c", ".bc"}
-EXCLUDED_DIRS = {".git", ".beam", ".codex-worktrees", "__pycache__", "node_modules", ".venv"}
+CONFIG_FILES = ("lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manifest.json")
+# Must match Beam.Broker.Pool.Files.excluded, including the task harness's shared artifact cache.
+EXCLUDED_DIRS = {".git", ".beam", ".worktrees", ".codex-worktrees", ".claude", ".codex",
+                 "__pycache__", "node_modules", ".venv"}
 
 
 def input_file(path: str) -> bool:
     p = Path(path)
-    return (not EXCLUDED_DIRS.intersection(p.parts) and
-            (p.suffix in INPUT_SUFFIXES or p.name in {"lean-toolchain", "lakefile.toml", "lake-manifest.json"}))
+    return not EXCLUDED_DIRS.intersection(p.parts) and (p.suffix in INPUT_SUFFIXES or p.name in CONFIG_FILES)
 
 
 def source_file(path: str) -> bool:

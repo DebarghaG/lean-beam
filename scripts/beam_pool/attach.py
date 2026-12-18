@@ -10,6 +10,8 @@ from pathlib import Path
 from .protocol import Failure, Snapshot, fields
 from .transport import rpc
 
+CONFIG_SCHEMA = 3
+
 
 async def attach(root: Path, endpoint: tuple[str, int], token: str,
                  config: Path, snapshot: str | None = None) -> dict:
@@ -45,7 +47,8 @@ async def attach(root: Path, endpoint: tuple[str, int], token: str,
     inputs = []
     for path, old in sorted(before.items()):
         current = (root / path).stat()
-        if (old.st_mtime_ns, old.st_size) != (current.st_mtime_ns, current.st_size):
+        if (old.st_mtime_ns, old.st_ctime_ns, old.st_size) != (
+                current.st_mtime_ns, current.st_ctime_ns, current.st_size):
             raise Failure("contentModified", "project changed during attachment")
         sec, nsec = divmod(current.st_mtime_ns, 1_000_000_000)
         inputs.append({"path": path, "size": current.st_size, "sec": sec, "nsec": nsec,
@@ -59,14 +62,17 @@ async def attach(root: Path, endpoint: tuple[str, int], token: str,
     # Atomic replacement protects readers; the lock preserves other concurrent attachments.
     with config.with_name(config.name + ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        data = {"schema": 2, "bindings": []}
+        data = {"schema": CONFIG_SCHEMA, "bindings": []}
         if config.exists():
             data = json.loads(config.read_text())
             fields(data, {"schema", "bindings"})
-            if data["schema"] != 2 or not isinstance(data["bindings"], list):
+            if data["schema"] != CONFIG_SCHEMA or not isinstance(data["bindings"], list):
                 raise Failure("invalidParams", "unsupported binding configuration; attach to a new config path")
         data["bindings"] = [b for b in data["bindings"] if b["root"] != str(root)]
+        # Copies can share a manifest even though their inode change times differ.
+        # The first scan rechecks files changed since this particular attachment.
         data["bindings"].append({"root": str(root), "host": endpoint[0], "port": endpoint[1],
+            "latestChangeNs": max(stamp.st_ctime_ns for stamp in before.values()),
             "snapshot": matched[0], "binding": uuid.uuid4().hex, "inputs": inputs_name})
         manifest_path = config.parent / inputs_name
         if not manifest_path.exists():

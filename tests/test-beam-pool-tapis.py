@@ -2,9 +2,9 @@
 """Deployment guardrails; no Tapis credentials or network access required."""
 
 import importlib.util
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock
 
 REPO = Path(__file__).resolve().parents[1]

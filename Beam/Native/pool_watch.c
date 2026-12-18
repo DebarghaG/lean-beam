@@ -15,6 +15,7 @@ static lean_obj_res beam_watch_error(int error) {
 #if defined(__linux__)
 #include <pthread.h>
 #include <sys/inotify.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef struct { int wd; char *relative; } beam_watch_dir;
@@ -39,6 +40,21 @@ static void beam_watch_register(void) {
     beam_watch_class = lean_register_external_class(beam_watch_finalize, beam_watch_foreach);
 }
 #endif
+
+/* Lean's FS.Metadata exposes mtime, which a source copy can restore, but not ctime. */
+LEAN_EXPORT lean_obj_res lean_beam_pool_change_time_ns(b_lean_obj_arg path, lean_obj_arg world) {
+    (void)world;
+#if defined(__linux__)
+    struct stat status;
+    if (stat(lean_string_cstr(path), &status) != 0)
+        return lean_io_result_mk_error(lean_decode_io_error(errno, path));
+    uint64_t ns = (uint64_t)status.st_ctim.tv_sec * 1000000000 + status.st_ctim.tv_nsec;
+    return lean_io_result_mk_ok(lean_uint64_to_nat(ns));
+#else
+    (void)path;
+    return beam_watch_error(ENOSYS);
+#endif
+}
 
 LEAN_EXPORT lean_obj_res lean_beam_pool_watch_new(lean_obj_arg world) {
     (void)world;
@@ -92,7 +108,8 @@ LEAN_EXPORT lean_obj_res lean_beam_pool_watch_read(b_lean_obj_arg object, lean_o
         for (size_t offset = 0; offset < (size_t)count;) {
             struct inotify_event *event = (void *)(buffer.bytes + offset);
             offset += sizeof(*event) + event->len;
-            if (event->mask & (IN_Q_OVERFLOW | IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) {
+            /* Self events and unmounts may have no name. Rescan the whole project. */
+            if (!event->len || (event->mask & (IN_Q_OVERFLOW | IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED))) {
                 result = lean_array_push(result, lean_mk_string("*"));
                 continue;
             }

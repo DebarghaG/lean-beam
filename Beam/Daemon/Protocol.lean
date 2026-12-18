@@ -5,6 +5,7 @@ Author: Emilio J. Gallego Arias
 -/
 
 import Lean
+import Beam.JsonFields
 import Beam.Path
 import Beam.Broker.Client
 import Beam.Broker.Transport
@@ -16,7 +17,7 @@ namespace Beam.Daemon
 open Beam.Broker
 
 def registrySchemaVersion : Nat :=
-  4
+  5
 
 inductive RegistryLifecycle where
   | live
@@ -49,12 +50,24 @@ local instance : FromJson UInt16 where
 structure WorkspaceBinding where
   workspaceId : WorkspaceId
   root : String
-  leanCmd? : Option String := none
-  plugin? : Option String := none
-  rocqCmd? : Option String := none
-  toolchain? : Option String := none
+  leanCmd : String
+  plugin : String
+  toolchain : String
   bundleId : String
-  deriving FromJson, ToJson
+  deriving ToJson, BEq
+
+instance : FromJson WorkspaceBinding where
+  fromJson? json := do
+    Beam.requireOnlyJsonFields "session workspace"
+      #["workspaceId", "root", "leanCmd", "plugin", "toolchain", "bundleId"] json
+    pure {
+      workspaceId := ← Beam.requiredField json "workspaceId"
+      root := ← Beam.requiredField json "root"
+      leanCmd := ← Beam.requiredField json "leanCmd"
+      plugin := ← Beam.requiredField json "plugin"
+      toolchain := ← Beam.requiredField json "toolchain"
+      bundleId := ← Beam.requiredField json "bundleId"
+    }
 
 /--
 The private descriptor for one wrapper-owned CLI session.
@@ -74,8 +87,31 @@ structure SessionDescriptor where
   /-- Hash of the complete frozen session configuration. -/
   configHash : String
   daemonBin : String
+  /-- Canonical owning root retained from the admitted runtime, independent of component layout. -/
+  installationRoot : String
   startedAt : String
-  deriving FromJson, ToJson
+  deriving ToJson, BEq
+
+instance : FromJson SessionDescriptor where
+  fromJson? json := do
+    Beam.requireOnlyJsonFields "session descriptor" #[
+      "schemaVersion", "lifecycle", "daemonId", "capability", "pid", "ownerPid", "port",
+      "workspace", "configHash", "daemonBin", "installationRoot", "startedAt"
+    ] json
+    pure {
+      schemaVersion := ← Beam.requiredField json "schemaVersion"
+      lifecycle := ← Beam.requiredField json "lifecycle"
+      daemonId := ← Beam.requiredField json "daemonId"
+      capability := ← Beam.requiredField json "capability"
+      pid := ← Beam.requiredField json "pid"
+      ownerPid := ← Beam.requiredField json "ownerPid"
+      port := ← Beam.requiredField json "port"
+      workspace := ← Beam.requiredField json "workspace"
+      configHash := ← Beam.requiredField json "configHash"
+      daemonBin := ← Beam.requiredField json "daemonBin"
+      installationRoot := ← Beam.requiredField json "installationRoot"
+      startedAt := ← Beam.requiredField json "startedAt"
+    }
 
 def SessionDescriptor.identity (entry : SessionDescriptor) : DaemonIdentity := {
   daemonId := entry.daemonId
@@ -107,17 +143,17 @@ private def daemonProbeRequestTimeoutMs : Nat :=
 private def daemonProbeOfResponse (resp : Response) : Except BrokerClientFailure DaemonProbe :=
   match resp with
   | .errorResult _ =>
-      .error <| .invalidResponse s!"Beam daemon stats probe failed: {(toJson resp).compress}"
+      .error { cause := .invalidResponse s!"Beam daemon stats probe failed: {(toJson resp).compress}", delivery := .responseReceived resp }
   | .successResult result _ => do
     let root ←
       match result.getObjValAs? String "root" with
       | .ok root => pure root
-      | .error err => throw <| .invalidResponse s!"invalid Beam daemon stats root: {err}"
+      | .error err => throw { cause := .invalidResponse s!"invalid Beam daemon stats root: {err}", delivery := .responseReceived resp }
     let identity ←
       match result.getObjValAs? DaemonIdentity "daemonIdentity" with
       | .ok identity => pure identity
       | .error err =>
-          throw <| .invalidResponse s!"invalid Beam daemon identity: {err}"
+          throw { cause := .invalidResponse s!"invalid Beam daemon identity: {err}", delivery := .responseReceived resp }
     pure { root, identity }
 
 private def daemonProbe
