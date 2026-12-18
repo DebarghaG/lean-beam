@@ -35,11 +35,11 @@ def staleDirectDepHintJson (hint : StaleDirectDepHint) : Json :=
 def staleSyncErrorData
     (targetPath : String)
     (hints : Array StaleDirectDepHint)
-    (completionBlockingDiagnostics : Array SyncBlockingDiagnostic := #[]) : Json :=
+    (completionBlockingDiagnostics : Array SyncDiagnostic := #[]) : Json :=
   let saveHints := hints.filter (·.needsSave)
   let recoveryPlan :=
     (saveHints.map fun hint => s!"lean-beam save \"{hint.path}\"") ++
-    #[s!"lean-beam refresh \"{targetPath}\"", "lake build"]
+    #[s!"lean-beam refresh \"{targetPath}\""]
   Json.mkObj [
     ("targetPath", toJson targetPath),
     ("staleDirectDeps", Json.arr <| hints.map staleDirectDepHintJson),

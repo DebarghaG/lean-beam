@@ -5,8 +5,10 @@ Author: Emilio J. Gallego Arias
 -/
 
 import Lean
+import Beam.JsonFields
 import Beam.LSP.Todo
 import Beam.Workspace.Protocol
+import Beam.WorkspaceOutput.Types
 
 open Lean
 
@@ -152,22 +154,6 @@ instance : FromJson Op where
     | .str "shutdown" => .ok .shutdown
     | j => .error s!"expected Beam daemon op, got {j.compress}"
 
-inductive Backend where
-  | lean
-  | rocq
-  deriving Inhabited, BEq, Repr, Ord
-
-instance : ToJson Backend where
-  toJson
-    | .lean => "lean"
-    | .rocq => "rocq"
-
-instance : FromJson Backend where
-  fromJson?
-    | .str "lean" => .ok .lean
-    | .str "rocq" => .ok .rocq
-    | j => .error s!"expected backend 'lean' or 'rocq', got {j.compress}"
-
 inductive GoalMode where
   | before
   | after
@@ -186,34 +172,22 @@ instance : FromJson GoalMode where
     | .str "after" => .ok .after
     | j => .error s!"expected goal mode 'before' or 'after', got {j.compress}"
 
-inductive GoalPpFormat where
-  | box
-  | pp
-  | str
-  deriving Inhabited, BEq, Repr
-
-def GoalPpFormat.key : GoalPpFormat → String
-  | .box => "Box"
-  | .pp => "Pp"
-  | .str => "Str"
-
-instance : ToJson GoalPpFormat where
-  toJson format := toJson format.key
-
-instance : FromJson GoalPpFormat where
-  fromJson?
-    | .str "Box" => .ok .box
-    | .str "Pp" => .ok .pp
-    | .str "Str" => .ok .str
-    | j => .error s!"expected pp format 'Box', 'Pp', or 'Str', got {j.compress}"
-
 structure Handle where
   workspaceId : WorkspaceId
-  backend : Backend
   epoch : Nat
   session : String
   raw : Json
-  deriving Inhabited, FromJson, ToJson
+  deriving Inhabited, ToJson
+
+instance : FromJson Handle where
+  fromJson? json := do
+    requireOnlyJsonFields "broker handle" #["workspaceId", "epoch", "session", "raw"] json
+    pure {
+      workspaceId := ← json.getObjValAs? WorkspaceId "workspaceId"
+      epoch := ← json.getObjValAs? Nat "epoch"
+      session := ← json.getObjValAs? String "session"
+      raw := ← json.getObjVal? "raw"
+    }
 
 /-- Select which user-facing Lean diagnostic severities a request may display. -/
 inductive DiagnosticScope where
@@ -240,10 +214,7 @@ Broker requests keep routing and correlation in one small envelope. Operation-sp
 below deliberately keeps the wire shape flat.
 -/
 
-structure RequestBackend where
-  backend : Backend := .lean
-
-structure RequestFile extends RequestBackend where
+structure RequestFile where
   path : String
 
 structure RequestVersionedFile extends RequestFile where
@@ -254,65 +225,56 @@ structure RequestPosition extends RequestVersionedFile where
   character : Nat
 
 structure SyncFileRequest extends RequestFile where
-  diagnosticScope? : Option DiagnosticScope := none
-  diagnosticsInResult? : Option Bool := none
+  diagnostics? : Option DiagnosticScope := none
 
 structure CloseRequest extends RequestFile where
-  diagnosticScope? : Option DiagnosticScope := none
+  diagnostics? : Option DiagnosticScope := none
   saveArtifacts? : Option Bool := none
 
 structure RunAtRequest extends RequestPosition where
   text : String
   storeHandle? : Option Bool := none
+  profile? : Option Bool := none
 
 structure ReferencesRequest extends RequestPosition where
   includeDeclaration? : Option Bool := none
 
-structure WorkspaceSymbolsRequest extends RequestBackend where
+structure WorkspaceSymbolsRequest where
   query : String
 
 structure CodeActionResolveRequest extends RequestVersionedFile where
   codeAction : Lsp.CodeAction
 
 structure SaveOleanRequest extends RequestFile where
-  diagnosticScope? : Option DiagnosticScope := none
+  diagnostics? : Option DiagnosticScope := none
 
 structure GoalsRequest extends RequestPosition where
-  text? : Option String := none
   mode? : Option GoalMode := none
-  compact? : Option Bool := none
-  ppFormat? : Option GoalPpFormat := none
 
-structure TodoRequest extends RequestPosition where
-  endLine : Nat
-  endCharacter : Nat
+structure TodoRequest extends RequestVersionedFile where
+  /-- The whole document when omitted. -/
+  range? : Option Lsp.Range := none
   kinds? : Option (Array Beam.LSP.Todo.TodoKind) := none
-  suggest? : Option Beam.LSP.Todo.TodoSuggestMode := none
 
 structure RunWithRequest where
   path : String
   text : String
   storeHandle? : Option Bool := none
   linear? : Option Bool := none
+  profile? : Option Bool := none
   handle : Handle
 
 structure ReleaseRequest where
   path : String
   handle : Handle
 
-structure InitLeanBackendConfig where
-  command : String
-  plugin : String
-
 structure InitWorkspaceRequest where
   workspaceMode? : Option Beam.Workspace.InitMode := none
   root : String
-  lean? : Option InitLeanBackendConfig := none
-  rocqCmd? : Option String := none
 
 /-- The fields owned by exactly one broker operation. -/
 inductive RequestPayload where
-  | ensure (request : RequestBackend)
+  | ensure
   | openDocs
   | cancel (cancelRequestId : String)
   | updateFile (request : RequestFile)
@@ -344,8 +306,29 @@ structure Request where
   clientRequestId? : Option String := none
   daemonCapability? : Option String := none
 
+/-- Every operation that can synchronize or close a document shares its admission boundary. -/
+def RequestPayload.documentPath? : RequestPayload → Option String
+  | .updateFile r => some r.path
+  | .syncFile r => some r.path
+  | .refreshFile r => some r.path
+  | .close r => some r.path
+  | .runAt r => some r.path
+  | .hover r => some r.path
+  | .signatureHelp r => some r.path
+  | .definition r => some r.path
+  | .references r => some r.path
+  | .documentSymbols r => some r.path
+  | .codeActionResolve r => some r.path
+  | .saveOlean r => some r.path
+  | .goals r => some r.path
+  | .todo r => some r.path
+  | .runWith r => some r.path
+  | .release r => some r.path
+  | .ensure | .openDocs | .cancel _ | .workspaceSymbols _ | .initWorkspace _
+  | .listWorkspaces | .dropWorkspace | .stats | .shutdown => none
+
 def RequestPayload.op : RequestPayload → Op
-  | .ensure _ => .ensure
+  | .ensure => .ensure
   | .openDocs => .openDocs
   | .cancel _ => .cancel
   | .updateFile _ => .updateFile
@@ -374,9 +357,8 @@ def RequestPayload.op : RequestPayload → Op
 def Request.op (request : Request) : Op :=
   request.payload.op
 
-def Request.ensure
-    (backend : Backend := .lean) : Request :=
-  { payload := .ensure { backend } }
+def Request.ensure : Request :=
+  { payload := .ensure }
 
 def Request.openDocs : Request :=
   { payload := .openDocs }
@@ -420,6 +402,14 @@ def Op.tracksActiveRequest : Op → Bool
   | .codeActionResolve | .saveOlean | .goals | .todo | .runWith | .release | .initWorkspace
   | .listWorkspaces | .dropWorkspace | .stats => true
 
+/-- Whether an operation uses the workspace's Lean session. -/
+def Op.usesSession : Op → Bool
+  | .ensure | .updateFile | .syncFile | .refreshFile | .close | .runAt | .hover
+  | .signatureHelp | .definition | .references | .documentSymbols | .workspaceSymbols
+  | .codeActionResolve | .saveOlean | .goals | .todo | .runWith | .release => true
+  | .openDocs | .cancel | .initWorkspace | .listWorkspaces | .dropWorkspace | .stats
+  | .shutdown => false
+
 private def Op.requestFields (op : Op) : Array String :=
   #["clientRequestId", "daemonCapability"] ++
   (match op.workspaceScope with
@@ -430,10 +420,10 @@ private def Op.requestFields (op : Op) : Array String :=
   | .cancel => #["cancelRequestId"]
   | .updateFile => #["path"]
   | .syncFile | .refreshFile =>
-      #["path", "diagnosticScope", "diagnosticsInResult"]
-  | .close => #["path", "diagnosticScope", "saveArtifacts"]
+      #["path", "diagnostics"]
+  | .close => #["path", "diagnostics", "saveArtifacts"]
   | .runAt =>
-      #["path", "version", "line", "character", "text", "storeHandle"]
+      #["path", "version", "line", "character", "text", "storeHandle", "profile"]
   | .hover | .signatureHelp | .definition =>
       #["path", "version", "line", "character"]
   | .references =>
@@ -441,32 +431,17 @@ private def Op.requestFields (op : Op) : Array String :=
   | .documentSymbols => #["path", "version"]
   | .workspaceSymbols => #["query"]
   | .codeActionResolve => #["path", "version", "codeAction"]
-  | .saveOlean => #["path", "diagnosticScope"]
-  | .goals =>
-      #[
-        "path", "version", "line", "character", "text", "mode", "compact",
-        "ppFormat"
-      ]
+  | .saveOlean => #["path", "diagnostics"]
+  | .goals => #["path", "version", "line", "character", "mode"]
   | .todo =>
-      #[
-        "path", "version", "line", "character", "endLine", "endCharacter", "kinds",
-        "suggest"
-      ]
+      #["path", "version", "range", "kinds"]
   | .runWith =>
-      #["path", "text", "storeHandle", "linear", "handle"]
+      #["path", "text", "storeHandle", "linear", "profile", "handle"]
   | .release => #["path", "handle"]
   | .initWorkspace =>
-      #["workspaceMode", "root", "leanCmd", "leanPlugin", "rocqCmd"]
+      #["workspaceMode", "root"]
   | .dropWorkspace => #[]
   | .listWorkspaces | .shutdown => #[]
-
-private def Op.acceptsBackendField : Op → Bool
-  | .ensure | .updateFile | .syncFile | .refreshFile | .close | .runAt | .hover
-  | .signatureHelp | .definition | .references | .documentSymbols | .workspaceSymbols
-  | .codeActionResolve | .saveOlean | .goals | .todo => true
-  | .runWith | .release
-  | .openDocs | .cancel | .initWorkspace | .listWorkspaces | .dropWorkspace | .stats
-  | .shutdown => false
 
 private def optionalJsonField [ToJson α] (name : String) : Option α → List (String × Json)
   | some value => [(name, toJson value)]
@@ -486,22 +461,22 @@ private def RequestPosition.jsonFields (request : RequestPosition) : List (Strin
   ]
 
 private def RequestPayload.jsonFields : RequestPayload → List (String × Json)
-  | .ensure _ => []
+  | .ensure => []
   | .openDocs => []
   | .cancel cancelRequestId => [("cancelRequestId", toJson cancelRequestId)]
   | .updateFile request => request.jsonFields
   | .syncFile request | .refreshFile request =>
       request.toRequestFile.jsonFields ++
-      optionalJsonField "diagnosticScope" request.diagnosticScope? ++
-      optionalJsonField "diagnosticsInResult" request.diagnosticsInResult?
+      optionalJsonField "diagnostics" request.diagnostics?
   | .close request =>
       request.toRequestFile.jsonFields ++
-      optionalJsonField "diagnosticScope" request.diagnosticScope? ++
+      optionalJsonField "diagnostics" request.diagnostics? ++
       optionalJsonField "saveArtifacts" request.saveArtifacts?
   | .runAt request =>
       request.toRequestPosition.jsonFields ++
       [("text", toJson request.text)] ++
-      optionalJsonField "storeHandle" request.storeHandle?
+      optionalJsonField "storeHandle" request.storeHandle? ++
+      optionalJsonField "profile" request.profile?
   | .hover request | .signatureHelp request | .definition request =>
       request.jsonFields
   | .references request =>
@@ -514,57 +489,26 @@ private def RequestPayload.jsonFields : RequestPayload → List (String × Json)
       request.toRequestVersionedFile.jsonFields ++ [("codeAction", toJson request.codeAction)]
   | .saveOlean request =>
       request.toRequestFile.jsonFields ++
-      optionalJsonField "diagnosticScope" request.diagnosticScope?
+      optionalJsonField "diagnostics" request.diagnostics?
   | .goals request =>
       request.toRequestPosition.jsonFields ++
-      optionalJsonField "text" request.text? ++
-      optionalJsonField "mode" request.mode? ++
-      optionalJsonField "compact" request.compact? ++
-      optionalJsonField "ppFormat" request.ppFormat?
+      optionalJsonField "mode" request.mode?
   | .todo request =>
-      request.toRequestPosition.jsonFields ++ [
-        ("endLine", toJson request.endLine),
-        ("endCharacter", toJson request.endCharacter)
-      ] ++
-      optionalJsonField "kinds" request.kinds? ++
-      optionalJsonField "suggest" request.suggest?
+      request.toRequestVersionedFile.jsonFields ++
+      optionalJsonField "range" request.range? ++
+      optionalJsonField "kinds" request.kinds?
   | .runWith request =>
       [("path", toJson request.path), ("text", toJson request.text)] ++
       optionalJsonField "storeHandle" request.storeHandle? ++
       optionalJsonField "linear" request.linear? ++
+      optionalJsonField "profile" request.profile? ++
       [("handle", toJson request.handle)]
   | .release request =>
       [("path", toJson request.path), ("handle", toJson request.handle)]
   | .initWorkspace request =>
       optionalJsonField "workspaceMode" request.workspaceMode? ++
-      [("root", toJson request.root)] ++
-      (match request.lean? with
-      | some lean => [
-          ("leanCmd", toJson lean.command),
-          ("leanPlugin", toJson lean.plugin)
-        ]
-      | none => []) ++
-      optionalJsonField "rocqCmd" request.rocqCmd?
+      [("root", toJson request.root)]
   | .stats | .listWorkspaces | .dropWorkspace | .shutdown => []
-
-def RequestPayload.backend? : RequestPayload → Option Backend
-  | .ensure request => some request.backend
-  | .updateFile request => some request.backend
-  | .syncFile request | .refreshFile request => some request.backend
-  | .close request => some request.backend
-  | .runAt request => some request.backend
-  | .hover request | .signatureHelp request | .definition request => some request.backend
-  | .references request => some request.backend
-  | .documentSymbols request => some request.backend
-  | .workspaceSymbols request => some request.backend
-  | .codeActionResolve request => some request.backend
-  | .saveOlean request => some request.backend
-  | .goals request => some request.backend
-  | .todo request => some request.backend
-  | .runWith request => some request.handle.backend
-  | .release request => some request.handle.backend
-  | .openDocs | .cancel _ | .initWorkspace _ | .listWorkspaces | .dropWorkspace
-  | .stats | .shutdown => none
 
 def Request.handle? (request : Request) : Option Handle :=
   match request.payload with
@@ -575,10 +519,6 @@ def Request.handle? (request : Request) : Option Handle :=
 instance : ToJson Request where
   toJson req := Json.mkObj <|
     [("op", toJson req.op)] ++
-    (if req.op.acceptsBackendField then
-      optionalJsonField "backend" req.payload.backend?
-    else
-      []) ++
     optionalJsonField "workspaceId" req.workspaceId? ++
     optionalJsonField "clientRequestId" req.clientRequestId? ++
     optionalJsonField "daemonCapability" req.daemonCapability? ++
@@ -586,8 +526,7 @@ instance : ToJson Request where
 
 private def requireRequestJsonFields (op : Op) : Json → Except String Unit
   | .obj fields =>
-      let backendFields := if op.acceptsBackendField then #["backend"] else #[]
-      let allowed := #["op"] ++ backendFields ++ op.requestFields
+      let allowed := #["op"] ++ op.requestFields
       let unexpected := fields.foldl (init := #[]) fun unexpected field _ =>
         if allowed.contains field then unexpected else unexpected.push field
       unless unexpected.isEmpty do
@@ -612,36 +551,23 @@ private def optionalField? [FromJson α] (j : Json) (field : String) : Except St
   | .error _ =>
       pure none
 
-private def requiredField [FromJson α] (j : Json) (field : String) : Except String α := do
-  let value ←
-    match j.getObjVal? field with
-    | .ok value => pure value
-    | .error _ => throw s!"missing '{field}'"
-  match fromJson? value with
-  | .ok decoded => pure decoded
-  | .error err => throw s!"invalid '{field}': {err}"
-
 private def decodeRequestFile
-    (j : Json)
-    (backend : Backend) : Except String RequestFile := do
+    (j : Json) : Except String RequestFile := do
   pure {
-    backend
     path := ← requiredField j "path"
   }
 
 private def decodeRequestVersionedFile
-    (j : Json)
-    (backend : Backend) : Except String RequestVersionedFile := do
-  let target ← decodeRequestFile j backend
+    (j : Json) : Except String RequestVersionedFile := do
+  let target ← decodeRequestFile j
   pure {
     toRequestFile := target
     version := ← requiredField j "version"
   }
 
 private def decodeRequestPosition
-    (j : Json)
-    (backend : Backend) : Except String RequestPosition := do
-  let target ← decodeRequestVersionedFile j backend
+    (j : Json) : Except String RequestPosition := do
+  let target ← decodeRequestVersionedFile j
   pure {
     toRequestVersionedFile := target
     line := ← requiredField j "line"
@@ -652,83 +578,75 @@ instance : FromJson Request where
   fromJson? j := do
     let op ← j.getObjValAs? Op "op"
     requireRequestJsonFields op j
-    let backend? ← optionalField? (α := Backend) j "backend"
-    let backend := backend?.getD .lean
     let payload ←
       match op with
-      | .ensure => pure <| .ensure { backend }
+      | .ensure => pure .ensure
       | .openDocs => pure .openDocs
       | .cancel => pure <| .cancel (← requiredField j "cancelRequestId")
-      | .updateFile => .updateFile <$> decodeRequestFile j backend
+      | .updateFile => .updateFile <$> decodeRequestFile j
       | .syncFile | .refreshFile => do
-          let target ← decodeRequestFile j backend
+          let target ← decodeRequestFile j
           let request : SyncFileRequest := {
             toRequestFile := target
-            diagnosticScope? := ← optionalField? (α := DiagnosticScope) j "diagnosticScope"
-            diagnosticsInResult? := ← optionalField? (α := Bool) j "diagnosticsInResult"
+            diagnostics? := ← optionalField? (α := DiagnosticScope) j "diagnostics"
           }
           pure <| if op == .syncFile then .syncFile request else .refreshFile request
       | .close => do
-          let target ← decodeRequestFile j backend
+          let target ← decodeRequestFile j
           pure <| .close {
             toRequestFile := target
-            diagnosticScope? := ← optionalField? (α := DiagnosticScope) j "diagnosticScope"
+            diagnostics? := ← optionalField? (α := DiagnosticScope) j "diagnostics"
             saveArtifacts? := ← optionalField? (α := Bool) j "saveArtifacts"
           }
       | .runAt => do
-          let target ← decodeRequestPosition j backend
+          let target ← decodeRequestPosition j
           pure <| .runAt {
             toRequestPosition := target
             text := ← requiredField j "text"
             storeHandle? := ← optionalField? (α := Bool) j "storeHandle"
+            profile? := ← optionalField? (α := Bool) j "profile"
           }
       | .hover | .signatureHelp | .definition => do
-          let target ← decodeRequestPosition j backend
+          let target ← decodeRequestPosition j
           pure <|
             if op == .hover then .hover target
             else if op == .signatureHelp then .signatureHelp target
             else .definition target
       | .references => do
-          let target ← decodeRequestPosition j backend
+          let target ← decodeRequestPosition j
           pure <| .references {
             toRequestPosition := target
             includeDeclaration? := ← optionalField? (α := Bool) j "includeDeclaration"
           }
-      | .documentSymbols => .documentSymbols <$> decodeRequestVersionedFile j backend
+      | .documentSymbols => .documentSymbols <$> decodeRequestVersionedFile j
       | .workspaceSymbols =>
           pure <| .workspaceSymbols {
-            backend
             query := ← requiredField j "query"
           }
       | .codeActionResolve => do
-          let target ← decodeRequestVersionedFile j backend
+          let target ← decodeRequestVersionedFile j
           pure <| .codeActionResolve {
             toRequestVersionedFile := target
             codeAction := ← requiredField j "codeAction"
           }
       | .saveOlean => do
-          let target ← decodeRequestFile j backend
+          let target ← decodeRequestFile j
           pure <| .saveOlean {
             toRequestFile := target
-            diagnosticScope? := ← optionalField? (α := DiagnosticScope) j "diagnosticScope"
+            diagnostics? := ← optionalField? (α := DiagnosticScope) j "diagnostics"
           }
       | .goals => do
-          let target ← decodeRequestPosition j backend
+          let target ← decodeRequestPosition j
           pure <| .goals {
             toRequestPosition := target
-            text? := ← optionalField? (α := String) j "text"
             mode? := ← optionalField? (α := GoalMode) j "mode"
-            compact? := ← optionalField? (α := Bool) j "compact"
-            ppFormat? := ← optionalField? (α := GoalPpFormat) j "ppFormat"
           }
       | .todo => do
-          let target ← decodeRequestPosition j backend
+          let target ← decodeRequestVersionedFile j
           pure <| .todo {
-            toRequestPosition := target
-            endLine := ← requiredField j "endLine"
-            endCharacter := ← requiredField j "endCharacter"
+            toRequestVersionedFile := target
+            range? := ← optionalField? (α := Lsp.Range) j "range"
             kinds? := ← optionalField? (α := Array Beam.LSP.Todo.TodoKind) j "kinds"
-            suggest? := ← optionalField? (α := Beam.LSP.Todo.TodoSuggestMode) j "suggest"
           }
       | .runWith => do
           let handle ← requiredField j "handle"
@@ -737,6 +655,7 @@ instance : FromJson Request where
             text := ← requiredField j "text"
             storeHandle? := ← optionalField? (α := Bool) j "storeHandle"
             linear? := ← optionalField? (α := Bool) j "linear"
+            profile? := ← optionalField? (α := Bool) j "profile"
             handle
           }
       | .release => do
@@ -746,19 +665,9 @@ instance : FromJson Request where
             handle
           }
       | .initWorkspace =>
-          let leanCmd? ← optionalField? (α := String) j "leanCmd"
-          let leanPlugin? ← optionalField? (α := String) j "leanPlugin"
-          let lean? ←
-            match leanCmd?, leanPlugin? with
-            | none, none => pure none
-            | some command, some plugin => pure <| some { command, plugin }
-            | some _, none => throw "'leanCmd' requires 'leanPlugin'"
-            | none, some _ => throw "'leanPlugin' requires 'leanCmd'"
           pure <| .initWorkspace {
             workspaceMode? := ← optionalField? (α := Beam.Workspace.InitMode) j "workspaceMode"
             root := ← requiredField j "root"
-            lean?
-            rocqCmd? := ← optionalField? (α := String) j "rocqCmd"
           }
       | .listWorkspaces => pure .listWorkspaces
       | .dropWorkspace => pure .dropWorkspace
@@ -814,16 +723,6 @@ def displayDetails (progress : SyncFileProgress) (includeDoneTrue : Bool := true
 
 end SyncFileProgress
 
-private def requireOnlyJsonFields
-    (label : String)
-    (allowed : Array String) : Json → Except String Unit
-  | .obj fields =>
-      let unexpected := fields.foldl (init := #[]) fun unexpected field _ =>
-        if allowed.contains field then unexpected else unexpected.push field
-      unless unexpected.isEmpty do
-        throw s!"{label} accepts no undeclared fields: {String.intercalate ", " unexpected.toList}"
-  | other => throw s!"{label} must be an object, got {other.compress}"
-
 structure SyncDiagnosticCounts where
   error : Nat := 0
   warning : Nat := 0
@@ -866,29 +765,67 @@ instance : FromJson SyncDiagnosticCounts where
       unknown
     }
 
-structure SyncBlockingDiagnostic where
+def diagnosticSeverityName : Option Lsp.DiagnosticSeverity → String
+  | some .error => "error"
+  | some .warning => "warning"
+  | some .information => "information"
+  | some .hint => "hint"
+  | none => "unknown"
+
+/-- Same-document diagnostic entry used in `diagnostics.items` and completion-blocker payloads. -/
+structure SyncDiagnostic where
   range : Lsp.Range
-  severity? : Option Lsp.DiagnosticSeverity := some .error
+  severity? : Option Lsp.DiagnosticSeverity := none
   message : String
   saveBlocking : Bool := false
   completionBlocking : Bool := false
-  deriving Inhabited, ToJson, BEq, Repr
+  /-- True when `message` was clipped to stay within the per-diagnostic or per-call byte budget. -/
+  truncated : Bool := false
+  deriving Inhabited, BEq, Repr
 
-instance : FromJson SyncBlockingDiagnostic where
+instance : ToJson SyncDiagnostic where
+  toJson diag :=
+    Json.mkObj <|
+      [("range", toJson diag.range)] ++
+      (match diag.severity? with
+      | some severity => [("severity", toJson severity)]
+      | none => []) ++
+      [
+        ("message", toJson diag.message),
+        ("saveBlocking", toJson diag.saveBlocking),
+        ("completionBlocking", toJson diag.completionBlocking)
+      ] ++
+      (if diag.truncated then [("truncated", toJson true)] else [])
+
+/-- Public CLI/MCP compact JSON encoding of `SyncDiagnostic`, shared by byte budgeting and output projection. -/
+def syncDiagnosticPublicJson (diag : SyncDiagnostic) : Json :=
+  Json.mkObj <|
+    [
+      ("range", toJson diag.range),
+      ("severity", toJson <| diagnosticSeverityName diag.severity?),
+      ("message", toJson diag.message),
+      ("save_blocking", toJson diag.saveBlocking),
+      ("completion_blocking", toJson diag.completionBlocking)
+    ] ++
+    (if diag.truncated then [("truncated", toJson true)] else [])
+
+instance : FromJson SyncDiagnostic where
   fromJson? json := do
-    requireOnlyJsonFields "sync blocking diagnostic"
-      #["range", "severity", "message", "saveBlocking", "completionBlocking"] json
+    requireOnlyJsonFields "sync diagnostic"
+      #["range", "severity", "message", "saveBlocking", "completionBlocking", "truncated"] json
     let range ← json.getObjValAs? Lsp.Range "range"
     let severity? ← optionalField? (α := Lsp.DiagnosticSeverity) json "severity"
     let message ← json.getObjValAs? String "message"
     let saveBlocking? ← optionalField? (α := Bool) json "saveBlocking"
     let completionBlocking? ← optionalField? (α := Bool) json "completionBlocking"
+    let truncated? ← optionalField? (α := Bool) json "truncated"
     pure {
       range
       severity?
       message
       saveBlocking := saveBlocking?.getD false
       completionBlocking := completionBlocking?.getD false
+      truncated := truncated?.getD false
     }
 
 structure SyncBlockingCommandMessage where
@@ -915,27 +852,41 @@ structure SyncResultReadiness where
   reason : String := "ok"
   /-- Number of save-blocking errors, including command messages that have no diagnostic. -/
   blockingErrorCount : Nat := 0
-  blockingDiagnostics : Array SyncBlockingDiagnostic := #[]
+  /-- True only when Lean denied readiness without identifying specific blockers and Beam inferred
+  fallback evidence from error diagnostics. -/
+  blockingEvidenceInferred : Bool := false
   blockingMessages : Array SyncBlockingCommandMessage := #[]
-  deriving Inhabited, ToJson, BEq, Repr
+  deriving Inhabited, BEq, Repr
+
+instance : ToJson SyncResultReadiness where
+  toJson readiness :=
+    Json.mkObj <|
+      [
+        ("saveReady", toJson readiness.saveReady),
+        ("reason", toJson readiness.reason),
+        ("blockingErrorCount", toJson readiness.blockingErrorCount)
+      ] ++
+      (if readiness.blockingEvidenceInferred then
+        [("blockingEvidenceInferred", toJson true)]
+      else []) ++
+      [("blockingMessages", toJson readiness.blockingMessages)]
 
 instance : FromJson SyncResultReadiness where
   fromJson? json := do
     requireOnlyJsonFields "sync readiness"
-      #["saveReady", "reason", "blockingErrorCount", "blockingDiagnostics", "blockingMessages"]
+      #["saveReady", "reason", "blockingErrorCount", "blockingEvidenceInferred", "blockingMessages"]
       json
     let saveReady ← json.getObjValAs? Bool "saveReady"
     let reason ← json.getObjValAs? String "reason"
     let blockingErrorCount ← json.getObjValAs? Nat "blockingErrorCount"
-    let blockingDiagnostics ←
-      json.getObjValAs? (Array SyncBlockingDiagnostic) "blockingDiagnostics"
+    let blockingEvidenceInferred? ← optionalField? (α := Bool) json "blockingEvidenceInferred"
     let blockingMessages ←
       json.getObjValAs? (Array SyncBlockingCommandMessage) "blockingMessages"
     pure {
       saveReady
       reason
       blockingErrorCount
-      blockingDiagnostics
+      blockingEvidenceInferred := blockingEvidenceInferred?.getD false
       blockingMessages
     }
 
@@ -978,23 +929,28 @@ instance : FromJson StreamDiagnostic where
 
 structure SyncResultDiagnostics where
   counts : SyncDiagnosticCounts := {}
-  items? : Option (Array StreamDiagnostic) := none
-  deriving Inhabited
+  items : Array SyncDiagnostic := #[]
+  /-- Count of selected diagnostics omitted to keep `diagnostics.items` within its byte budget
+  (or omitted under MCP save-receipt stdout backpressure). -/
+  omitted : Nat := 0
+  deriving Inhabited, BEq, Repr
 
 instance : ToJson SyncResultDiagnostics where
   toJson diagnostics :=
     Json.mkObj <|
-      [("counts", toJson diagnostics.counts)] ++
-      match diagnostics.items? with
-      | some items => [("items", toJson items)]
-      | none => []
+      [
+        ("counts", toJson diagnostics.counts),
+        ("items", toJson diagnostics.items)
+      ] ++
+      (if diagnostics.omitted > 0 then [("omitted", toJson diagnostics.omitted)] else [])
 
 instance : FromJson SyncResultDiagnostics where
   fromJson? json := do
-    requireOnlyJsonFields "sync diagnostics" #["counts", "items"] json
+    requireOnlyJsonFields "sync diagnostics" #["counts", "items", "omitted"] json
     let counts ← json.getObjValAs? SyncDiagnosticCounts "counts"
-    let items? ← optionalField? (α := Array StreamDiagnostic) json "items"
-    pure { counts, items? }
+    let items ← json.getObjValAs? (Array SyncDiagnostic) "items"
+    let omitted? ← optionalField? (α := Nat) json "omitted"
+    pure { counts, items, omitted := omitted?.getD 0 }
 
 structure SyncFileResult where
   path : String
@@ -1009,6 +965,9 @@ structure UpdateFileResult where
   deriving Inhabited, FromJson, ToJson, BEq, Repr
 
 structure CancelResult where
+  /-- Whether a matching active request was marked for cancellation.
+  This acknowledgement does not establish execution or cleanup settlement;
+  see the [soft cancellation contract](../../docs/STATUS.md#soft-cancellation). -/
   cancelled : Bool
   deriving FromJson, ToJson
 
@@ -1052,6 +1011,7 @@ structure SaveOleanResult where
   oleanServer? : Option String := none
   oleanPrivate? : Option String := none
   ir? : Option String := none
+  irSig? : Option String := none
   bc? : Option String := none
   sync : SyncFileResult
   deriving Inhabited
@@ -1084,6 +1044,9 @@ instance : ToJson SaveOleanResult where
       (match result.ir? with
       | some path => [("ir", toJson path)]
       | none => []) ++
+      (match result.irSig? with
+      | some path => [("irSig", toJson path)]
+      | none => []) ++
       (match result.bc? with
       | some path => [("bc", toJson path)]
       | none => []) ++
@@ -1093,7 +1056,7 @@ instance : FromJson SaveOleanResult where
   fromJson? json := do
     requireOnlyJsonFields "save result" #[
       "path", "module", "version", "sourceHash", "olean", "ilean", "c", "trace",
-      "oleanServer", "oleanPrivate", "ir", "bc", "sync"
+      "oleanServer", "oleanPrivate", "ir", "irSig", "bc", "sync"
     ] json
     let path ← json.getObjValAs? String "path"
     let module ← json.getObjValAs? String "module"
@@ -1106,6 +1069,7 @@ instance : FromJson SaveOleanResult where
     let oleanServer? ← optionalField? (α := String) json "oleanServer"
     let oleanPrivate? ← optionalField? (α := String) json "oleanPrivate"
     let ir? ← optionalField? (α := String) json "ir"
+    let irSig? ← optionalField? (α := String) json "irSig"
     let bc? ← optionalField? (α := String) json "bc"
     let sync ← json.getObjValAs? SyncFileResult "sync"
     unless path == sync.path do
@@ -1122,6 +1086,7 @@ instance : FromJson SaveOleanResult where
       oleanServer?
       oleanPrivate?
       ir?
+      irSig?
       bc?
       sync
     }
@@ -1148,6 +1113,22 @@ instance : FromJson CloseSaveResult where
     unless closed do
       throw "close-save result requires 'closed' to be true"
     pure { saved }
+
+/-- A committed checkpoint whose requested close was refused because the document changed. -/
+structure SaveFinalizationStaleData where
+  saved : SaveOleanResult
+  currentVersion? : Option Nat := none
+
+instance : ToJson SaveFinalizationStaleData where
+  toJson data := Json.mkObj <|
+    [("reason", toJson "savedDocumentChanged"), ("closed", toJson false),
+     ("saved", toJson data.saved)] ++ optionalJsonField "currentVersion" data.currentVersion?
+
+/-- Retain committed evidence and arbitrary original data without duplicating the outer error. -/
+structure SaveFinalizationFailureData where
+  saved : SaveOleanResult
+  originalData? : Option Json := none
+  deriving ToJson
 
 /-- A broker failure together with observations collected before the request failed. -/
 structure ResponseFailure where
@@ -1213,21 +1194,52 @@ def syncBarrierIncompleteCode : String :=
 def saveTraceStaleCode : String :=
   "saveTraceStale"
 
+def saveImportsChangedCode : String :=
+  "saveImportsChanged"
+
 def saveUnsupportedSetupCode : String :=
   "saveUnsupportedSetup"
 
 def saveTargetNotModuleCode : String :=
   "saveTargetNotModule"
 
+instance : ToJson Beam.WorkspaceOutput.Source where
+  toJson
+    | .stdout => toJson "stdout"
+    | .stderr => toJson "stderr"
+
+instance : FromJson Beam.WorkspaceOutput.Source where
+  fromJson?
+    | .str "stdout" => .ok .stdout
+    | .str "stderr" => .ok .stderr
+    | _ => .error "workspace output source must be stdout or stderr"
+
+instance : ToJson Beam.WorkspaceOutput.Chunk where
+  toJson chunk := Json.mkObj [
+    ("source", toJson chunk.source), ("text", toJson chunk.text),
+    ("omittedBefore", toJson chunk.omittedBefore)]
+
+instance : FromJson Beam.WorkspaceOutput.Chunk where
+  fromJson? json := do
+    requireOnlyJsonFields "workspace output" #["source", "text", "omittedBefore"] json
+    let source ← requiredField json "source"
+    let text : String ← requiredField json "text"
+    let omittedBefore ← requiredField json "omittedBefore"
+    unless !text.isEmpty && text.utf8ByteSize ≤ Beam.WorkspaceOutput.chunkLimit do
+      throw "workspace output text must contain 1 to 8192 UTF-8 bytes"
+    return { source, text, omittedBefore }
+
 private inductive StreamKind where
   | response
   | fileProgress
   | diagnostic
+  | workspaceOutput
 
 private def StreamKind.key : StreamKind → String
   | .response => "response"
   | .fileProgress => "fileProgress"
   | .diagnostic => "diagnostic"
+  | .workspaceOutput => "workspaceOutput"
 
 private instance : ToJson StreamKind where
   toJson kind := toJson kind.key
@@ -1237,6 +1249,7 @@ private instance : FromJson StreamKind where
     | .str "response" => .ok .response
     | .str "fileProgress" => .ok .fileProgress
     | .str "diagnostic" => .ok .diagnostic
+    | .str "workspaceOutput" => .ok .workspaceOutput
     | j => .error s!"expected Beam daemon stream kind, got {j.compress}"
 
 /-- One decoded broker stream event with exactly the payload selected by its wire `kind`. -/
@@ -1244,12 +1257,14 @@ inductive StreamMessage where
   | response (clientRequestId? : Option String) (response : Response)
   | fileProgress (clientRequestId? : Option String) (progress : SyncFileProgress)
   | diagnostic (clientRequestId? : Option String) (diagnostic : StreamDiagnostic)
+  | workspaceOutput (clientRequestId? : Option String) (chunk : Beam.WorkspaceOutput.Chunk)
   deriving Inhabited
 
 def StreamMessage.clientRequestId? : StreamMessage → Option String
   | .response clientRequestId? _
   | .fileProgress clientRequestId? _
-  | .diagnostic clientRequestId? _ => clientRequestId?
+  | .diagnostic clientRequestId? _
+  | .workspaceOutput clientRequestId? _ => clientRequestId?
 
 instance : ToJson StreamMessage where
   toJson
@@ -1267,6 +1282,12 @@ instance : ToJson StreamMessage where
         Json.mkObj <| [
           ("kind", toJson StreamKind.diagnostic),
           ("payload", toJson streamDiagnostic)
+        ] ++ optionalJsonField "clientRequestId" clientRequestId?
+
+    | .workspaceOutput clientRequestId? chunk =>
+        Json.mkObj <| [
+          ("kind", toJson StreamKind.workspaceOutput),
+          ("payload", toJson chunk)
         ] ++ optionalJsonField "clientRequestId" clientRequestId?
 
 private def decodeStreamPayload [FromJson α]
@@ -1289,6 +1310,8 @@ instance : FromJson StreamMessage where
         pure <| .fileProgress clientRequestId? (← decodeStreamPayload kind payload)
     | .diagnostic =>
         pure <| .diagnostic clientRequestId? (← decodeStreamPayload kind payload)
+    | .workspaceOutput =>
+        pure <| .workspaceOutput clientRequestId? (← decodeStreamPayload kind payload)
 
 def Response.success (result : Json) : Response :=
   .successResult result none

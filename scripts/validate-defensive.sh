@@ -11,6 +11,8 @@ system_git="$(command -v git)"
 system_mktemp="$(command -v mktemp)"
 system_rm="$(command -v rm)"
 system_rsync="$(command -v rsync)"
+# Fixture commands may shadow python3 later; guard resolution must keep the real interpreter.
+system_python="$(python3 -c 'import sys; print(sys.executable)')"
 
 keep_root=0
 print_root=0
@@ -23,9 +25,10 @@ Usage:
   bash scripts/validate-defensive.sh [--keep-root] [--print-root] -- <command...>
 
 Default validation command sequence:
-  1. lake build beam-cli
-  2. bash tests/test-beam-install.sh
-  3. bash tests/test-beam-slow.sh
+  1. bash scripts/lint-shell.sh
+  2. lake build beam-cli
+  3. bash tests/test-beam-install.sh
+  4. bash tests/test-beam-slow.sh
 
 This script is a maintainer safety wrapper. It clones the current checkout into /tmp,
 overlays the working tree state, sets fake HOME/CODEX_HOME/CLAUDE_HOME/TMPDIR, and
@@ -86,11 +89,11 @@ write_guard_wrapper() {
 #!/usr/bin/env bash
 set -euo pipefail
 
-real_bin="$real_bin"
+real_bin=$(printf '%q' "$real_bin")
 validation_root="\${BEAM_VALIDATION_ROOT:?missing BEAM_VALIDATION_ROOT}"
 
 resolve_operand() {
-  python3 - "\$1" <<'PY'
+  $(printf '%q' "$system_python") - "\$1" <<'PY'
 import os, sys
 path = sys.argv[1]
 if os.path.isabs(path):
@@ -376,7 +379,9 @@ log "overlaying current working tree state"
 "$system_rsync" -a --delete \
   --exclude='.git' \
   --exclude='.lake/' \
+  --exclude='.native-test/' \
   --exclude='.beam/' \
+  --exclude='.worktrees/' \
   --exclude='.codex-worktrees/' \
   "$repo_root"/ "$clone_root"/
 
@@ -387,6 +392,7 @@ fi
 if [ "${#custom_command[@]}" -gt 0 ]; then
   run_step "running custom command" ${custom_command[@]+"${custom_command[@]}"}
 else
+  run_step "bash scripts/lint-shell.sh" bash scripts/lint-shell.sh
   run_step "lake build beam-cli" lake build beam-cli
   run_step "bash tests/test-beam-install.sh" bash tests/test-beam-install.sh
   run_step "bash tests/test-beam-slow.sh" bash tests/test-beam-slow.sh

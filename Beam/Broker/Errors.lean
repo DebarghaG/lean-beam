@@ -6,6 +6,7 @@ Author: Emilio J. Gallego Arias
 
 import Lean
 import Beam.Broker.Protocol
+import Beam.LSP.Lib.ExternalBuild
 
 open Lean
 
@@ -18,6 +19,7 @@ inductive BrokerFailureCode where
   | workerExited
   | syncBarrierIncomplete
   | saveTraceStale
+  | saveImportsChanged
   | saveUnsupportedSetup
   | saveTargetNotModule
   | internalError
@@ -30,6 +32,7 @@ def BrokerFailureCode.name : BrokerFailureCode → String
   | .workerExited => "workerExited"
   | .syncBarrierIncomplete => syncBarrierIncompleteCode
   | .saveTraceStale => saveTraceStaleCode
+  | .saveImportsChanged => saveImportsChangedCode
   | .saveUnsupportedSetup => saveUnsupportedSetupCode
   | .saveTargetNotModule => saveTargetNotModuleCode
   | .internalError => "internalError"
@@ -41,6 +44,7 @@ def BrokerFailureCode.all : Array BrokerFailureCode := #[
   .workerExited,
   .syncBarrierIncomplete,
   .saveTraceStale,
+  .saveImportsChanged,
   .saveUnsupportedSetup,
   .saveTargetNotModule,
   .internalError
@@ -55,6 +59,23 @@ structure BrokerFailure where
   data? : Option Json := none
   deriving Inhabited
 
+/-- A delivery failure leaves the operation's effects unconfirmed, without authorizing replay. -/
+structure UnconfirmedOperationData where
+  operationMayHaveCompleted : Bool := true
+  deriving ToJson, FromJson
+
+instance : FromJson BrokerFailure where
+  fromJson? json := do
+    Beam.requireOnlyJsonFields "Beam broker failure" #["code", "message", "data"] json
+    let name ← json.getObjValAs? String "code"
+    let some code := BrokerFailureCode.ofName? name
+      | throw s!"unknown broker failure code '{name}'"
+    let message ← match json.getObjVal? "message" with
+      | .ok value => fromJson? value
+      | .error _ => pure ""
+    -- Explicit JSON null is still supplied error data, distinct from an absent field.
+    pure { code, message, data? := (json.getObjVal? "data").toOption }
+
 def BrokerFailure.toResponseFailure (failure : BrokerFailure) : ResponseFailure :=
   {
     error := {
@@ -63,6 +84,9 @@ def BrokerFailure.toResponseFailure (failure : BrokerFailure) : ResponseFailure 
       data? := failure.data?
     }
   }
+
+instance : ToJson BrokerFailure where
+  toJson failure := toJson failure.toResponseFailure.error
 
 def BrokerFailure.toResponse (failure : BrokerFailure) : Response :=
   failure.toResponseFailure.toResponse
@@ -78,6 +102,38 @@ def errorResponseFor
     (message : String := "")
     (data? : Option Json := none) : Response :=
   (responseFailureFor code message data?).toResponse
+
+/-- Recovery supported by the boundary that observed a worker failure. It never replays work. -/
+inductive WorkerRecovery where
+  | newHelper
+  | newBackend
+  | restartWorkspace
+  | sync (uri : String)
+  deriving BEq, Repr
+
+instance : ToJson WorkerRecovery where
+  toJson
+    | .newHelper => Json.mkObj [("kind", toJson "newHelper")]
+    | .newBackend => Json.mkObj [("kind", toJson "newBackend")]
+    | .restartWorkspace => Json.mkObj [("kind", toJson "restartWorkspace")]
+    | .sync uri => Json.mkObj [("kind", toJson "sync"), ("uri", toJson uri)]
+
+instance : FromJson WorkerRecovery where
+  fromJson? json := do
+    match ← json.getObjValAs? String "kind" with
+    | "newHelper" => pure .newHelper
+    | "newBackend" => pure .newBackend
+    | "restartWorkspace" => pure .restartWorkspace
+    | "sync" => .sync <$> json.getObjValAs? String "uri"
+    | kind => throw s!"unknown worker recovery '{kind}'"
+
+def workerRecoveryData (recovery : WorkerRecovery) (originalData? : Option Json := none) : Json :=
+  Json.mkObj <| [("recovery", toJson recovery)] ++
+    originalData?.toList.map (fun data => ("originalData", data))
+
+def ResponseFailure.withWorkerRecovery (failure : ResponseFailure)
+    (recovery : WorkerRecovery) : ResponseFailure :=
+  { failure with error.data? := some <| workerRecoveryData recovery failure.error.data? }
 
 def documentVersionMismatchErrorData
     (expectedVersion acceptedVersion : Nat)
@@ -116,5 +172,17 @@ def backendResponseFailure
     (message : String := "")
     (data? : Option Json := none) : ResponseFailure :=
   { error := { code := errorCodeName code, message, data? } }
+
+/-- Attach file-specific recovery only to explicit typed file-worker failures. -/
+def fileWorkerResponseFailure
+    (code : JsonRpc.ErrorCode)
+    (message : String)
+    (uri? : Option String)
+    (data? : Option Json := none) : ResponseFailure :=
+  let failure := backendResponseFailure code message data?
+  match code, uri? with
+  | .workerExited, some uri | .workerCrashed, some uri =>
+      failure.withWorkerRecovery (.sync uri)
+  | _, _ => failure
 
 end Beam.Broker

@@ -16,13 +16,13 @@ progress so it can report a stable failure state.
 -/
 abbrev StderrSink := ByteArray → IO Bool
 
-/-- The bounded result of releasing an owned stderr capture. -/
+/-- The bounded result of waiting for an owned stderr drain. -/
 inductive StderrCaptureOutcome where
-  /-- The writer exited and the source reached EOF. -/
+  /-- The source reached EOF. This does not establish that its writer exited. -/
   | drained
-  /-- The source stopped with an I/O error after the writer exited. -/
+  /-- The drain stopped with a source I/O error. -/
   | sourceFailed (error : IO.Error)
-  /-- EOF was not observed within the bound because some process may still hold the pipe open. -/
+  /-- The drain did not finish within the bound; some process may still hold the pipe open. -/
   | pipeStillOpen
 
 private structure StderrSinkState where
@@ -67,11 +67,12 @@ private def appendBoundedTail
       set combined
 
 private partial def drainStderr
-    (source : IO.FS.Handle)
+    (read : USize → IO ByteArray)
     (tail : Std.Mutex ByteArray)
     (tailLimit : Nat)
-    (sinkState : Std.Mutex StderrSinkState) : IO Unit := do
-  let chunk ← source.read 8192
+    (sinkState : Std.Mutex StderrSinkState)
+    (readSize : USize) : IO Unit := do
+  let chunk ← read readSize
   unless chunk.isEmpty do
     appendBoundedTail tail tailLimit chunk
     sinkState.atomically do
@@ -85,17 +86,23 @@ private partial def drainStderr
             sink? := none
             failure? := state.failure? <|> some err
           }
-    drainStderr source tail tailLimit sinkState
+    drainStderr read tail tailLimit sinkState readSize
 
-def StderrCapture.start
-    (source : IO.FS.Handle)
+def StderrCapture.startWithReader
+    (read : USize → IO ByteArray)
     (tailLimit : Nat)
-    (sink? : Option StderrSink := none) : IO StderrCapture := do
+    (sink? : Option StderrSink := none)
+    (readSize : USize := 8192) : IO StderrCapture := do
+  if readSize == 0 then throw <| IO.userError "stderr capture read size must be positive"
   let tail ← Std.Mutex.new ByteArray.empty
   let sinkState ← Std.Mutex.new ({ sink? } : StderrSinkState)
   let drainTask ← IO.asTask (prio := Task.Priority.dedicated) <|
-    drainStderr source tail tailLimit sinkState
+    drainStderr read tail tailLimit sinkState readSize
   pure { tail, sinkState, drainTask }
+
+def StderrCapture.start (source : IO.FS.Handle) (tailLimit : Nat)
+    (sink? : Option StderrSink := none) (readSize : USize := 8192) : IO StderrCapture :=
+  startWithReader source.read tailLimit sink? readSize
 
 def StderrCapture.snapshot (capture : StderrCapture) : IO String := do
   let bytes ← capture.tail.atomically get
@@ -113,12 +120,12 @@ def StderrCapture.disableSinkAndAwaitCurrentWrite
     pure state.failure?
 
 /--
-Finish a capture after its writer has been reaped. This operation never tries to cancel the blocking
-pipe read: Lean task cancellation cannot interrupt the synchronous `Handle.read`. If EOF is not
-observed within the bound, a descendant still owns the pipe (or writer exit was misclassified), so
-the caller receives `pipeStillOpen` instead of waiting indefinitely.
+Wait within a bound for the drain task to finish, independently of any process wait. Completion
+observes EOF or a source error; it does not establish that the writer exited. This operation never
+tries to cancel the blocking pipe read: Lean task cancellation cannot interrupt synchronous
+`Handle.read`. An unfinished drain returns `pipeStillOpen` and remains active.
 -/
-def StderrCapture.finishAfterWriterExit
+def StderrCapture.awaitCompletion
     (capture : StderrCapture)
     (timeoutMs : Nat := 1000) : IO StderrCaptureOutcome := do
   match ← Beam.waitTaskWithTimeout capture.drainTask timeoutMs with

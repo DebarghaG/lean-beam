@@ -12,6 +12,7 @@ import Beam.LSP.Goals
 import Beam.LSP.Todo
 import Beam.LSP.Save
 import Beam.LSP.DiagnosticsBarrier
+import Beam.LSP.ImportBasis
 import Beam.LSP.Lib.Goal
 import BeamTest.TestHarness
 
@@ -39,12 +40,14 @@ structure SendRunAtSpec where
   character : Nat
   text : String
   storeHandle : Bool := false
+  profile : Bool := false
   deriving Inhabited, Repr, ToJson
 
 structure RunWithSpec where
   text : String
   storeHandle : Bool := false
   linear : Bool := false
+  profile : Bool := false
   deriving Inhabited, Repr, ToJson
 
 structure GoalsSpec where
@@ -61,7 +64,6 @@ structure TodoSpec where
   endLine : Nat
   endCharacter : Nat
   kinds? : Option (Array Beam.LSP.Todo.TodoKind) := none
-  suggest? : Option Beam.LSP.Todo.TodoSuggestMode := none
   deriving Inhabited, Repr, ToJson
 
 structure SaveArtifactsSpec where
@@ -118,7 +120,11 @@ instance : FromJson SendRunAtSpec where
       match j.getObjValAs? Bool "storeHandle" with
       | .ok b => b
       | .error _ => false
-    pure { version?, line, character, text, storeHandle }
+    let profile :=
+      match j.getObjValAs? Bool "profile" with
+      | .ok b => b
+      | .error _ => false
+    pure { version?, line, character, text, storeHandle, profile }
 
 instance : FromJson RunWithSpec where
   fromJson? j := do
@@ -131,7 +137,11 @@ instance : FromJson RunWithSpec where
       match j.getObjValAs? Bool "linear" with
       | .ok b => b
       | .error _ => false
-    pure { text, storeHandle, linear }
+    let profile :=
+      match j.getObjValAs? Bool "profile" with
+      | .ok b => b
+      | .error _ => false
+    pure { text, storeHandle, linear, profile }
 
 structure DocHandle where
   id : Nat
@@ -211,6 +221,11 @@ private def registerRequest (requestID : RequestID) (params : Json) : ScenarioM 
     }
   }
   pure req
+
+/-- Send JSON unchanged so request tests can exercise malformed or omitted fields. -/
+def sendRawRequest (method : String) (params : Json) : ScenarioM ReqHandle := do
+  let requestID ← sendRequest method params
+  registerRequest requestID params
 
 private partial def waitForRequestOutcome (expectedID : RequestID) : ScenarioM RequestOutcome := do
   if let some outcome ← takeQueuedResponse? expectedID then
@@ -358,7 +373,7 @@ def changeDocBatch (doc : DocHandle) (specs : Array ChangeSpec) : ScenarioM Unit
   let docState ← getDocState doc
   let contentChanges := specs.map mkRangeChange
   let params : DidChangeTextDocumentParams := {
-    textDocument := { uri := docState.uri, version? := docState.versionNo }
+    textDocument := ⟨docState.uri, docState.versionNo⟩
     contentChanges
   }
   Ipc.writeNotification ⟨"textDocument/didChange", params⟩
@@ -419,13 +434,11 @@ def notifyWatchedFileChanged (path : System.FilePath)
 def sendRunAt (doc : DocHandle) (spec : SendRunAtSpec) : ScenarioM ReqHandle := do
   let docState ← getDocState doc
   let params : Beam.LSP.RunAt.Params := {
-    textDocument := {
-      uri := docState.uri
-      version? := some (spec.version?.getD (docState.versionNo - 1))
-    }
+    textDocument := ⟨docState.uri, some (spec.version?.getD (docState.versionNo - 1))⟩
     position := { line := spec.line, character := spec.character }
     text := spec.text
     storeHandle? := if spec.storeHandle then some true else none
+    profile? := if spec.profile then some true else none
   }
   let requestID ← sendRequest Beam.LSP.RunAt.method (toJson params)
   registerRequest requestID (toJson params)
@@ -438,6 +451,7 @@ def runWithHandle (doc : DocHandle) (handle : Beam.LSP.RunAt.Handle) (spec : Run
     text := spec.text
     storeHandle? := if spec.storeHandle then some true else none
     linear? := if spec.linear then some true else none
+    profile? := if spec.profile then some true else none
   }
   let requestID ← sendRequest Beam.LSP.RunAt.runWithMethod (toJson params)
   registerRequest requestID (toJson params)
@@ -445,10 +459,7 @@ def runWithHandle (doc : DocHandle) (handle : Beam.LSP.RunAt.Handle) (spec : Run
 def sendGoals (doc : DocHandle) (spec : GoalsSpec) : ScenarioM ReqHandle := do
   let docState ← getDocState doc
   let params : Beam.LSP.Goals.Params := {
-    textDocument := {
-      uri := docState.uri
-      version? := some (spec.version?.getD (docState.versionNo - 1))
-    }
+    textDocument := ⟨docState.uri, some (spec.version?.getD (docState.versionNo - 1))⟩
     position := { line := spec.line, character := spec.character }
   }
   let method := if spec.useAfter then Beam.LSP.Goals.afterMethod else Beam.LSP.Goals.prevMethod
@@ -458,16 +469,24 @@ def sendGoals (doc : DocHandle) (spec : GoalsSpec) : ScenarioM ReqHandle := do
 def sendTodo (doc : DocHandle) (spec : TodoSpec) : ScenarioM ReqHandle := do
   let docState ← getDocState doc
   let params : Beam.LSP.Todo.TodoParams := {
-    textDocument := {
-      uri := docState.uri
-      version? := some (spec.version?.getD (docState.versionNo - 1))
-    }
-    range := {
+    textDocument := ⟨docState.uri, some (spec.version?.getD (docState.versionNo - 1))⟩
+    range? := some {
       start := { line := spec.startLine, character := spec.startCharacter }
       «end» := { line := spec.endLine, character := spec.endCharacter }
     }
     kinds? := spec.kinds?
-    suggest? := spec.suggest?
+  }
+  let requestID ← sendRequest Beam.LSP.Todo.method (toJson params)
+  registerRequest requestID (toJson params)
+
+/-- A todo request without a range, which covers the whole document. -/
+def sendTodoWholeDocument
+    (doc : DocHandle)
+    (kinds? : Option (Array Beam.LSP.Todo.TodoKind) := none) : ScenarioM ReqHandle := do
+  let docState ← getDocState doc
+  let params : Beam.LSP.Todo.TodoParams := {
+    textDocument := ⟨docState.uri, some (docState.versionNo - 1)⟩
+    kinds?
   }
   let requestID ← sendRequest Beam.LSP.Todo.method (toJson params)
   registerRequest requestID (toJson params)
@@ -501,6 +520,23 @@ def sendDiagnosticsBarrier (doc : DocHandle) (spec : DiagnosticsBarrierSpec := {
   let docState ← getDocState doc
   let params := WaitForDiagnosticsParams.mk docState.uri (spec.version?.getD (docState.versionNo - 1))
   let requestID ← sendRequest Beam.LSP.DiagnosticsBarrier.method (toJson params)
+  registerRequest requestID (toJson params)
+
+def sendImportBasisCapture (doc : DocHandle) (eventSeq : Nat := 0) : ScenarioM ReqHandle := do
+  let docState ← getDocState doc
+  let params : Beam.LSP.ImportBasis.CaptureParams := { textDocument := { uri := docState.uri }, eventSeq }
+  let requestID ← sendRequest Beam.LSP.ImportBasis.captureMethod (toJson params)
+  registerRequest requestID (toJson params)
+
+def sendImportBasisCheck (doc : DocHandle) (version? : Option Nat := none)
+    (publishedModules : Array Beam.LSP.ImportBasis.PublishedModule := #[]) :
+    ScenarioM ReqHandle := do
+  let docState ← getDocState doc
+  let params : Beam.LSP.ImportBasis.CheckParams := {
+    textDocument := ⟨docState.uri, some (version?.getD (docState.versionNo - 1))⟩
+    publishedModules
+  }
+  let requestID ← sendRequest Beam.LSP.ImportBasis.checkMethod (toJson params)
   registerRequest requestID (toJson params)
 
 def sendReleaseHandle (doc : DocHandle) (handle : Beam.LSP.RunAt.Handle) : ScenarioM ReqHandle := do

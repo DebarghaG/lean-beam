@@ -17,7 +17,8 @@ if [ "$platform_system" != "Linux" ]; then
   exit 0
 fi
 
-beam_script="$PWD/scripts/lean-beam"
+: "${BEAM_TEST_INSTALLATION:?run tests/test-beam-slow.sh to construct the test installation}"
+beam_script="$BEAM_TEST_INSTALLATION/bin/lean-beam"
 
 if [ ! -x "$beam_script" ]; then
   echo "missing lean-beam wrapper at $beam_script" >&2
@@ -187,13 +188,16 @@ if sandbox_beam stats >"$missing_out" 2>"$missing_err"; then
   sed -n '1,160p' "$missing_out" >&2
   exit 1
 fi
-if ! grep -Fq "lean-beam --root '$project_root'" "$missing_err" || \
-    ! grep -Fq -- "--session-dir '$control_root/" "$missing_err" || \
-    ! grep -Fq " serve" "$missing_err"; then
-  echo "expected the missing-owner error to preserve the exact sandbox session selector" >&2
-  sed -n '1,160p' "$missing_err" >&2
-  exit 1
-fi
+python3 - "$missing_out" "$project_root" "$control_root" <<'PYSELECTOR'
+import json, sys
+from pathlib import Path
+report, project, control = sys.argv[1:]
+command = json.loads(Path(report).read_text())["error"]["data"]["remedy_command"]
+assert command["executable"] == "lean-beam", command
+assert command["arguments"][:3] == ["--root", project, "--session-dir"], command
+assert Path(command["arguments"][3]).parent == Path(control), command
+assert command["arguments"][4:] == ["serve"], command
+PYSELECTOR
 
 sandbox_owner owner-1
 if ! wait_for_registry || ! wait_for_nonempty_file "$owner_out" "sandbox owner response"; then
@@ -206,7 +210,7 @@ daemon_id_1="$(read_json_field "$registry" daemonId)"
 port_1="$(read_json_field "$registry" port)"
 
 doctor_out="$(sandbox_beam doctor)"
-if ! printf '%s\n' "$doctor_out" | grep -q 'daemon status: live'; then
+if ! grep -q 'daemon status: live' <<< "$doctor_out"; then
   echo "expected a separate PID namespace to observe the owned daemon endpoint" >&2
   printf '%s\n' "$doctor_out" >&2
   exit 1
@@ -230,8 +234,8 @@ if sandbox_beam serve >"$duplicate_out" 2>"$duplicate_err"; then
   echo "expected a second sandbox owner to be rejected" >&2
   exit 1
 fi
-if ! grep -Fq 'already owned' "$duplicate_err"; then
-  echo "expected duplicate-owner diagnostics to identify the live owner" >&2
+if ! grep -Fq 'existing Beam session descriptor' "$duplicate_err"; then
+  echo "expected duplicate-owner diagnostics to identify the existing descriptor" >&2
   sed -n '1,160p' "$duplicate_err" >&2
   exit 1
 fi
@@ -269,7 +273,7 @@ if ! wait "$owner_pid"; then
   exit 1
 fi
 owner_pid=""
-if find "$control_root" -name beam-daemon.json -print -quit | grep -q .; then
+if find "$control_root" -name beam-daemon.json -print -quit | grep . >/dev/null; then
   echo "expected explicit shutdown to remove the owned generation registry" >&2
   exit 1
 fi
@@ -312,12 +316,21 @@ if sandbox_beam stats >"$after_kill_out" 2>"$after_kill_err"; then
   sed -n '1,160p' "$after_kill_out" >&2
   exit 1
 fi
-if ! grep -Fq "Beam daemon connect failed" "$after_kill_err"; then
-  echo "expected the ordinary call itself to report the unavailable endpoint" >&2
-  sed -n '1,160p' "$after_kill_err" >&2
+if [ "$(json_file_text_field "$after_kill_out" error.code)" != "sessionRecoveryRequired" ] || \
+    [ "$(json_file_text_field "$after_kill_out" error.data.generation)" != "$daemon_id_2" ]; then
+  echo "expected the dead-owner command to report typed exact-generation recovery" >&2
+  sed -n '1,160p' "$after_kill_out" >&2
   exit 1
 fi
-if ! find "$control_root" -name beam-daemon.json -print -quit | grep -q .; then
+python3 - "$after_kill_out" "$after_kill_err" <<'PYCOMMAND'
+import json, shlex, sys
+from pathlib import Path
+command = json.loads(Path(sys.argv[1]).read_text())["error"]["data"]["remedy_command"]
+assert shlex.split(Path(sys.argv[2]).read_text().splitlines()[-1]) == [
+    command["executable"], *command["arguments"]]
+PYCOMMAND
+
+if ! find "$control_root" -name beam-daemon.json -print -quit | grep . >/dev/null; then
   echo "expected ordinary cross-domain lookup to preserve the unsafe descriptor" >&2
   exit 1
 fi
@@ -336,7 +349,7 @@ if [ -e "$registry" ]; then
   echo "expected exact-generation recovery to remove the authoritative fence" >&2
   exit 1
 fi
-recovery_path="$(json_text_field "$recovery_json" result.quarantinedPath)"
+recovery_path="$(json_text_field "$recovery_json" result.quarantined_path)"
 if [ ! -f "$recovery_path" ]; then
   echo "expected sandbox recovery to preserve quarantined evidence" >&2
   printf '%s\n' "$recovery_json" >&2

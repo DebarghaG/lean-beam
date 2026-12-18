@@ -30,7 +30,7 @@ private structure Options where
   redact? : Option Bool := none
 
 private def usage : String :=
-  "usage: lean-beam [--root PATH] feedback-report --stdin|--input <path> [--bundle none|dir|zip] [--output-dir <path>] [--no-redact]"
+  "usage: lean-beam [--pretty] [--root PATH] feedback-report --stdin|--input <path> [--bundle none|dir|zip] [--output-dir <path>] [--no-redact]"
 
 private def inputShapeHelp : String :=
   s!"input must be a JSON object with required string fields: {Beam.Feedback.requiredInputFieldsText}"
@@ -53,43 +53,32 @@ private def help : String :=
     "  {\"title\":\"Daemon startup failure\",\"kind\":\"bug\",\"severity\":\"high\",\"summary\":\"Beam failed to start\",\"reproduction\":\"lean-beam run-at Demo.lean 1 0\",\"expected\":\"A response is returned.\",\"actual\":\"The daemon closed the connection.\"}"
   ]
 
-private def parseBundleMode (raw : String) : IO Beam.Feedback.BundleMode := do
+private def parseBundleMode (raw : String) : CliM Beam.Feedback.BundleMode := do
   match fromJson? (α := Beam.Feedback.BundleMode) (Json.str raw) with
   | .ok mode => pure mode
-  | .error err => throw <| IO.userError s!"invalid feedback bundle mode: {err}"
+  | .error err => throw <| CliFailure.usage s!"invalid feedback bundle mode: {err}"
 
-private partial def parseOptions (opts : Options) : List String → IO Options
+private partial def parseOptions (opts : Options) : List String → CliM Options
   | [] => pure opts
   | "--stdin" :: rest => do
       let text ← (← IO.getStdin).readToEnd
       parseOptions { opts with input? := some text } rest
   | "--input" :: path :: rest => do
-      let text ← IO.FS.readFile (System.FilePath.mk path)
+      let text ← readCliFile "--input" path
       parseOptions { opts with input? := some text } rest
-  | "--input" :: _ => throw <| IO.userError usage
+  | "--input" :: _ => throw <| CliFailure.usage "--input requires PATH" (some usage)
   | "--bundle" :: mode :: rest => do
       parseOptions { opts with bundle? := some (← parseBundleMode mode) } rest
-  | "--bundle" :: _ => throw <| IO.userError usage
+  | "--bundle" :: _ => throw <| CliFailure.usage "--bundle requires MODE" (some usage)
   | "--output-dir" :: path :: rest => do
       parseOptions { opts with outputDir? := some (System.FilePath.mk path) } rest
-  | "--output-dir" :: _ => throw <| IO.userError usage
+  | "--output-dir" :: _ => throw <| CliFailure.usage "--output-dir requires PATH" (some usage)
   | "--no-redact" :: rest =>
       parseOptions { opts with redact? := some false } rest
-  | _ => throw <| IO.userError usage
+  | args => throw <| CliFailure.usage s!"invalid feedback-report arguments: {String.intercalate " " args}" (some usage)
 
 private def confidentialIdentityJson : Json :=
   ({ name := Beam.Version.cliName } : Beam.Version.Identity).asJson
-
-private def versionIdentityJson (home : System.FilePath) : IO Json := do
-  let appPath ← IO.appPath
-  let wrapper? ← IO.getEnv "BEAM_WRAPPER_PATH"
-  let publicCommand? ← IO.getEnv "BEAM_PUBLIC_COMMAND"
-  let identity ← Beam.Version.mkRuntimeIdentity
-    (publicCommand?.getD "beam-cli")
-    (some home)
-    (wrapper? := wrapper?)
-    (beamCli? := some appPath.toString)
-  pure identity.asJson
 
 private def feedbackDaemonRequestTimeoutMs : Nat :=
   5000
@@ -118,8 +107,9 @@ private def collectDaemonPayload
       pure (stats, openDocs, warnings)
   | .absent =>
       pure (Json.null, Json.null, warnings.push "no live Beam daemon was available for stats/open-files")
-  | .draining _ =>
-      pure (Json.null, Json.null, warnings.push "the Beam daemon is draining")
+  | .unresponsive entry failure =>
+      pure (Json.null, Json.null, warnings.push
+        s!"Beam session {entry.daemonId} endpoint did not validate: {failure.detail}")
   | .selectorMismatch entry =>
       let controlDir ← Beam.Daemon.controlDirFor root explicitControlDir?
       pure (Json.null, Json.null, warnings.push <|
@@ -129,12 +119,12 @@ private def collectDaemonPayload
       pure (Json.null, Json.null, warnings.push <| blocker.message root controlDir)
 
 private def collectNonConfidential
-    (home : System.FilePath)
+    (identity : IO Beam.Version.Identity)
     (root? : Option System.FilePath)
     (explicitControlDir? : Option System.FilePath)
     (warnings : Array String) : IO Beam.Feedback.Collection := do
   let generatedAt ← Beam.utcTimestamp
-  let identity ← versionIdentityJson home
+  let identity := (← identity).asJson
   let (stats, openDocs, daemon, warnings) ←
     match root? with
     | none =>
@@ -176,7 +166,7 @@ private def applyOverrides
     | some redact => { input with redact }
     | none => input
 
-def run (home : System.FilePath) (cliOpts : CliOptions) (args : List String) : IO Unit := do
+def run (identity : IO Beam.Version.Identity) (cliOpts : CliOptions) (args : List String) : CliM Unit := do
   if args == ["--help"] || args == ["-h"] then
     IO.println help
     return
@@ -184,33 +174,33 @@ def run (home : System.FilePath) (cliOpts : CliOptions) (args : List String) : I
   let inputText ←
     match opts.input? with
     | some text => pure text
-    | none => throw <| IO.userError help
+    | none => throw <| CliFailure.usage "feedback-report requires --stdin or --input PATH" (some usage)
   let json ←
     try
       parseJsonText "feedback input json" inputText
-    catch e =>
-      throw <| IO.userError s!"invalid feedback input: {inputShapeHelp}; {e.toString}"
+    catch failure =>
+      throw <| CliFailure.usage s!"invalid feedback input: {inputShapeHelp}; {failure.failure.error.message}"
   let input ←
     match fromJson? (α := Beam.Feedback.Input) json with
     | .ok input => pure input
-    | .error err => throw <| IO.userError s!"invalid feedback input: {err}"
+    | .error err => throw <| CliFailure.usage s!"invalid feedback input: {err}"
   let input ←
     match applyOverrides input opts with
     | .ok input => pure input
-    | .error err => throw <| IO.userError s!"invalid feedback input: {err}"
+    | .error err => throw <| CliFailure.usage s!"invalid feedback input: {err}"
   let needsRoot := !input.confidential || (input.bundle != .none && opts.outputDir?.isNone)
   let (root?, warnings) ←
     if needsRoot then
       try
-        let root ← projectRootAny cliOpts
+        let root ← inspectionRoot cliOpts
         pure (some root, #[])
       catch e =>
-        pure (none, #[e.toString])
+        pure (none, #[e.failure.error.message])
     else
       pure (none, #[])
   let collection ←
     if input.confidential then collectConfidential
-    else collectNonConfidential home root? cliOpts.explicitControlDir? warnings
+    else collectNonConfidential identity root? cliOpts.explicitControlDir? warnings
   let allowedRoots ←
     if Beam.Feedback.Internal.needsEvidenceRoots input then
       match root? with
@@ -225,6 +215,6 @@ def run (home : System.FilePath) (cliOpts : CliOptions) (args : List String) : I
     outputDir? := opts.outputDir?
     allowedRoots
   }
-  printJsonLine <| Beam.Feedback.Result.toJson result
+  printJsonLine (Beam.Feedback.Result.toJson result) cliOpts.jsonOutputFormat
 
 end Beam.Cli.Feedback

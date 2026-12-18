@@ -7,13 +7,14 @@ Author: Emilio J. Gallego Arias
 import Lean
 import Beam.Cli.Args
 import Beam.Cli.Broker
+import Beam.Cli.ClientDoctor
 import Beam.Cli.DaemonManager
 import Beam.Cli.Feedback
 import Beam.Cli.Info
-import Beam.Cli.InstallPrune
+import Beam.Cli.Installation
+import Beam.Cli.Prune
 import Beam.Cli.LeanOperation
 import Beam.Cli.Project
-import Beam.Cli.RuntimeBundle
 import Beam.Cli.Usage
 
 open Lean
@@ -26,7 +27,9 @@ private inductive SessionState where
   | absent
   | running
   | stopping
+  | shutdownUnconfirmed
   | recoveryRequired
+  | unresponsive
   deriving BEq, Repr
 
 private instance : ToJson SessionState where
@@ -34,7 +37,9 @@ private instance : ToJson SessionState where
     | .absent => "absent"
     | .running => "running"
     | .stopping => "stopping"
+    | .shutdownUnconfirmed => "shutdownUnconfirmed"
     | .recoveryRequired => "recoveryRequired"
+    | .unresponsive => "unresponsive"
 
 private structure SessionStatus where
   state : SessionState
@@ -42,7 +47,13 @@ private structure SessionStatus where
   sessionDir : String
   generation? : Option String := none
   detail? : Option String := none
-  deriving ToJson
+
+private instance : ToJson SessionStatus where
+  toJson status := Json.mkObj <|
+    [("state", toJson status.state), ("workspace", toJson ({ root := status.workspace } : Beam.Workspace.Descriptor)),
+     ("session_dir", toJson status.sessionDir)] ++
+    status.generation?.toList.map (fun value => ("generation", toJson value)) ++
+    status.detail?.toList.map (fun value => ("detail", toJson value))
 
 private structure SessionTransitionWarning where
   code : String
@@ -61,7 +72,13 @@ private structure SessionRecoveryResult where
   generation? : Option String := none
   quarantinedPath? : Option String := none
   reason? : Option String := none
-  deriving ToJson
+
+private instance : ToJson SessionRecoveryResult where
+  toJson result := Json.mkObj <|
+    [("state", toJson result.state), ("changed", toJson result.changed)] ++
+    result.generation?.toList.map (fun value => ("generation", toJson value)) ++
+    result.quarantinedPath?.toList.map (fun value => ("quarantined_path", toJson value)) ++
+    result.reason?.toList.map (fun value => ("reason", toJson value))
 
 private def mkSessionStatus
     (state : SessionState)
@@ -74,83 +91,76 @@ private def mkSessionStatus
   detail?
 }
 
-private def updateVersionForRocqGoals
-    (root : System.FilePath)
-    (client : ProjectDaemonClient)
-    (path : String) : IO Nat := do
-  let resp ← requestBroker root client {
-    payload := .updateFile { backend := .rocq, path }
-  }
-  match decodeUpdateFileResult resp with
-  | .ok result => pure result.version
-  | .error (.broker failure) => throw <| IO.userError failure.error.message
-  | .error (.invalidPayload detail) =>
-      throw <| IO.userError <|
-        s!"update_file returned an invalid result while obtaining document version: {detail}"
-
 private def runLeanRunAt
+    (runtime : RuntimeAccess)
     (opts : CliOptions)
     (action path versionText lineText characterText : String)
     (textArgs : List String)
-    (storeHandle : Bool := false) : IO Unit := do
+    (storeHandle : Bool := false) : CliM Unit := do
+  if textArgs.isEmpty then
+    throw <| CliFailure.usage s!"{action} requires path, version, line, character, and text"
+      (commandUsage? action)
   let version ← parseNatArg "version" versionText
   let line ← parseNatArg "line" lineText
   let character ← parseNatArg "character" characterText
+  let (profile, textArgs) ← parseProfileArg textArgs
   let parsedText ← parseTextArg s!"{action} <path> <version> <line> <character>" textArgs
-  let root ← projectRoot opts .lean
-  withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client => do
+  let root ← projectRoot opts
+  withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client => do
     let req ← withEnvClientRequestId <|
-      leanRunAtRequest path version line character parsedText.text (storeHandle := storeHandle)
+      leanRunAtRequest path version line character parsedText.text
+        (storeHandle := storeHandle) (profile := profile)
     maybeEmitTextDebug req.clientRequestId? action parsedText.source parsedText.text
     callBrokerWithProgress root client req (leanRunAtWaitSpec action path line character)
+      opts.jsonOutputFormat
 
 private def runLeanRunWith
+    (runtime : RuntimeAccess)
     (opts : CliOptions)
     (action path : String)
     (args : List String)
-    (linear : Bool := false) : IO Unit := do
+    (linear : Bool := false) : CliM Unit := do
   let textArgs :=
     match args with
     | [] => []
     | "--handle-file" :: _ :: rest => rest
     | _ :: rest => rest
-  if handleArgReadsStdin args && textArgReadsStdin textArgs then
-    throw <| IO.userError <| String.intercalate "\n" [
-      textArgUsage s!"{action} <path> <handle-json|-|--handle-file <path>>",
+  let (_, profileFreeTextArgs) ← parseProfileArg textArgs
+  if handleArgReadsStdin args && textArgReadsStdin profileFreeTextArgs then
+    throw <| CliFailure.usage
       "cannot read both handle json and continuation text from stdin; pass the handle inline, use --handle-file, or use --text-file for the text"
-    ]
+      (some (textArgUsage s!"{action} <path> <handle-json|-|--handle-file <path>>"))
   let (handle, textArgs) ← parseHandleInput s!"{action} <path>" args
+  let (profile, textArgs) ← parseProfileArg textArgs
   let parsedText ← parseTextArg s!"{action} <path> <handle-json|-|--handle-file <path>>" textArgs
-  let root ← projectRoot opts .lean
+  let root ← projectRoot opts
   let req ← withEnvClientRequestId <|
-    leanRunWithRequest path handle parsedText.text (linear := linear)
+    leanRunWithRequest path handle parsedText.text (linear := linear) (profile := profile)
   maybeEmitTextDebug req.clientRequestId? action parsedText.source parsedText.text
-  withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client =>
+  withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
     callBrokerWithProgress root client req (leanRunWithWaitSpec path (linear := linear))
+      opts.jsonOutputFormat
 
 private def runLeanRelease
+    (runtime : RuntimeAccess)
     (opts : CliOptions)
     (action : String)
     (path : String)
-    (args : List String) : IO Unit := do
-  let root ← projectRoot opts .lean
+    (args : List String) : CliM Unit := do
   let (handle, extra) ← parseHandleInput s!"{action} <path>" args
   unless extra.isEmpty do
-    throw <| IO.userError (handleArgUsage s!"{action} <path>")
-  withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client =>
-    callBroker root client <| leanReleaseRequest path handle
+    throw <| CliFailure.usage s!"unexpected {action} arguments: {String.intercalate " " extra}"
+      (some (handleArgUsage s!"{action} <path>"))
+  let root ← projectRoot opts
+  withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
+    callBroker root client (leanReleaseRequest path handle) opts.jsonOutputFormat
 
-private def stopProjectSession (opts : CliOptions) : IO Unit := do
+private def stopProjectSession (runtime : RuntimeAccess) (opts : CliOptions) : CliM Unit := do
   let root ← explicitProjectRoot opts "stop"
-  match ← shutdownRegisteredProjectDaemon root opts.explicitControlDir? with
+  match ← shutdownRegisteredProjectDaemon runtime.control root opts.explicitControlDir? with
   | .absent =>
-      printResponse <| Response.success <|
-        toJson ({ state := .absent, changed := false } : SessionTransitionResult)
-  | .alreadyStopping =>
-      printResponse <| Response.success <| toJson ({
-        state := .stopping
-        changed := false
-      } : SessionTransitionResult)
+      printResponse (.success <| toJson ({ state := .absent, changed := false } : SessionTransitionResult))
+        none opts.jsonOutputFormat
   | .stopping delivery =>
       let warning? ←
         match delivery with
@@ -165,22 +175,20 @@ private def stopProjectSession (opts : CliOptions) : IO Unit := do
               code := "shutdownDeliveryFailed"
               message := ← daemonFailureMessage root failure opts.explicitControlDir?
             } : SessionTransitionWarning)
-      printResponse <| Response.success <| toJson ({
+      printResponse (.success <| toJson ({
         state := .stopping
         changed := true
         warning?
-      } : SessionTransitionResult)
+      } : SessionTransitionResult)) none opts.jsonOutputFormat
 
-private def recoverProjectSession (opts : CliOptions) (args : List String) : IO Unit := do
-  let root ← explicitProjectRoot opts "recover"
-  let (generation?, forceOpaque) ←
+private def recoverProjectSession (runtime : RuntimeAccess) (opts : CliOptions) (args : List String) : CliM Unit := do
+  let generation ←
     match args with
-    | ["--generation", generation] => pure (some generation, false)
-    | ["--force"] => pure (none, true)
+    | ["--generation", generation] => pure generation
     | _ =>
-        throw <| IO.userError
-          "usage: lean-beam --root PATH [--session-dir DIR] recover --generation ID | --force"
-  let result ← recoverProjectDaemon root generation? forceOpaque opts.explicitControlDir?
+        throw <| commandUsageFailure ("recover" :: args)
+  let root ← explicitProjectRoot opts "recover"
+  let result ← recoverProjectDaemon runtime.control root generation opts.explicitControlDir?
   let result : SessionRecoveryResult :=
     match result with
     | .absent => {
@@ -194,298 +202,273 @@ private def recoverProjectSession (opts : CliOptions) (args : List String) : IO 
         generation? := some generation
         quarantinedPath? := some quarantinedPath.toString
       }
-    | .recoveredOpaque quarantinedPath => {
-        state := .absent
-        changed := true
-        quarantinedPath? := some quarantinedPath.toString
-        reason? := some "opaque"
-      }
-  printResponse <| Response.success <| toJson result
+  printResponse (.success <| toJson result) none opts.jsonOutputFormat
 
-private def parseBackendName (name : String) : IO Backend := do
-  match fromJson? (Json.str name) with
-  | .ok backend => pure backend
-  | .error err => throw <| IO.userError err
-
-private def runThenHoldUntilInterrupted
+/-- Initialize an acquired foreground owner, then hold it until shutdown.
+The caller owns the enclosing signal/owner scopes; initialization must reject pre-readiness stops. -/
+def runThenHoldUntilInterrupted
+    (watcher : InterruptWatcher)
     (owner : ProjectDaemonOwner)
-    (act : IO Unit) : IO Unit :=
-  withInterruptWatcher fun watcher => do
-    act
-    while !(← watcher.interrupted) && (← owner.exitCode?).isNone &&
-        (← owner.registered) && !(← IO.checkCanceled) do
-      IO.sleep 50
-    if ← watcher.interrupted then
-      watcher.awaitInterrupt
-    else if let some exitCode ← owner.exitCode? then
-      unless exitCode == 0 do
-        let tail := (← owner.stderrTail).trimAscii.toString
-        let detail := if tail.isEmpty then "" else s!"\ndaemon stderr tail:\n{tail}"
-        throw <| IO.userError s!"owned Beam daemon exited with status {exitCode}{detail}"
+    (act : IO Unit) : IO Unit := do
+  -- Initialization owns the pre-readiness cancellation check, including a stop latched
+  -- during acquisition. Skipping it would report success without publishing readiness.
+  act
+  while !(← watcher.interrupted) && (← owner.exitCode?).isNone &&
+      (← owner.registered) && !(← IO.checkCanceled) do
+    IO.sleep 50
+  if ← watcher.interrupted then
+    watcher.awaitInterrupt
+  else if let some exitCode ← owner.exitCode? then
+    unless exitCode == 0 do
+      let tail := (← owner.stderrTail).trimAscii.toString
+      let detail := if tail.isEmpty then "" else s!"\ndaemon stderr tail:\n{tail}"
+      throw <| IO.userError s!"owned Beam daemon exited with status {exitCode}{detail}"
 
-private def serveBackend
-    (home : System.FilePath)
-    (opts : CliOptions)
-    (backend : Backend) : IO Unit := do
-  let root ← projectRoot opts backend
-  withProjectDaemonOwner home root backend
-      (explicitControlDir? := opts.explicitControlDir?) fun owner =>
-    runThenHoldUntilInterrupted owner do
-      callBrokerQuiet root owner.client <| Request.ensure backend
-      printResponse <| Response.success <| toJson <|
-        mkSessionStatus .running root owner.client.controlDir (some owner.generation)
-      (← IO.getStdout).flush
-      IO.eprintln <|
-        "beam: serving Beam session; interrupt this process or run when finished:\n" ++
-        wrapperSessionCommand root owner.client.controlDir .stop
+private def serveProject
+    (runtime : RuntimeAccess)
+    (opts : CliOptions) : CliM Unit := do
+  let root ← projectRoot opts
+  withOwnerResponse (fun printReadiness => ExceptT.mk <| withOwnerInterruptWatcher fun watcher =>
+    (withProjectDaemonOwner runtime.resolve root
+      (explicitControlDir? := opts.explicitControlDir?) fun owner => do
+        IO.eprintln "beam: loading Lake workspace configuration..."
+        ensureProjectSession watcher root owner.client
+        if (← watcher.interrupted) || (← IO.checkCanceled) then
+          throw CliFailure.cancelled
+        printReadiness <| Response.success <| toJson <|
+          mkSessionStatus .running root owner.client.controlDir (some owner.generation)
+        IO.eprintln <|
+          "beam: serving Beam session; interrupt this process or run when finished:\n" ++
+          (wrapperSessionCommand root owner.client.controlDir .stop).display
+        runThenHoldUntilInterrupted watcher owner (pure ())).run) opts.jsonOutputFormat
 
-private def sessionStatus (opts : CliOptions) : IO Unit := do
-  let root ← projectRootAny opts
+private def sessionStatus (opts : CliOptions) : CliM Unit := do
+  let root ← inspectionRoot opts
   let sessionDir ← Beam.Daemon.controlDirFor root opts.explicitControlDir?
   let result : SessionStatus ←
     match ← observeProjectRegistry root opts.explicitControlDir? with
     | .absent => pure <| mkSessionStatus .absent root sessionDir
     | .live entry => pure <| mkSessionStatus .running root sessionDir (some entry.daemonId)
-    | .draining entry => pure <| mkSessionStatus .stopping root sessionDir (some entry.daemonId)
     | .selectorMismatch entry =>
-        throw <| IO.userError <| sessionSelectorMismatchMessage root sessionDir entry
+        throw <| selectorMismatchFailure root sessionDir entry
+    | .recoveryRequired (.unusable entry .shutdownUnconfirmed) =>
+        pure <| mkSessionStatus .shutdownUnconfirmed root sessionDir (some entry.daemonId)
+          (some RegistryUnsafeReason.shutdownUnconfirmed.message)
     | .recoveryRequired blocker =>
         pure <| mkSessionStatus .recoveryRequired root sessionDir blocker.generation?
           (some blocker.statusDetail)
-  printResponse <| Response.success (toJson result)
+    | .unresponsive entry failure =>
+        pure <| mkSessionStatus .unresponsive root sessionDir (some entry.daemonId)
+          (some failure.detail)
+  printResponse (.success (toJson result)) none opts.jsonOutputFormat
 
-def runCommand (home : System.FilePath) (opts : CliOptions) : IO Unit := do
+private def dispatchCommand (installation : Installation) (opts : CliOptions) : CliM Unit := do
+  match installation.admitCommand opts.args with
+  | .ok () => pure ()
+  | .error rejection => throw <| .usage rejection.message
+  let home := installation.home
+  let runtime := installation.runtime
   match opts.args with
-  | [] | ["-h"] | ["--help"] | ["help"] =>
-      IO.println usage
+  | ["-h"] | ["--help"] | ["help"] =>
+      IO.println installation.usage
   | "version" :: [] | "--version" :: [] =>
-      printVersion home
-  | "bundle-install" :: toolchain :: [] =>
-      let cacheRoot ←
-        match ← IO.getEnv "BEAM_INSTALL_BUNDLE_DIR" with
-        | some path => pure <| System.FilePath.mk path
-        | none =>
-            let roots ← installBundleCacheRoots
-            pure <| roots.headD (beamStateDir home / installBundlesDirName)
-      let _ ← ensureToolchainBundleIn cacheRoot home toolchain
-      pure ()
+      printVersion installation.cliIdentity
+  | "toolchain-build-info" :: [] =>
+      printJsonLine compilerBuildInfo opts.jsonOutputFormat
   | "prune" :: args =>
-      runInstallPrune home args
-  | "validated-toolchains" :: [] =>
-      printValidatedToolchains home "lean"
-  | "validated-toolchains" :: backend :: [] =>
-      printValidatedToolchains home backend
-  | "compatible-release-lines" :: [] =>
-      printCompatibleReleaseLines home
-  | "install-layout" :: [] =>
-      printInstallLayout
-  | "install-manifest" :: payloadHash :: sourceCommitArg :: createdWithToolchains =>
-      printInstallManifest payloadHash sourceCommitArg createdWithToolchains
-  | "install-manifest-with-source-commit" :: manifestPath :: sourceCommitArg :: [] =>
-      printInstallManifestWithSourceCommit (System.FilePath.mk manifestPath) sourceCommitArg
-  | "install-runtime-validate" :: path :: [] =>
-      validateInstalledRuntimeForReuse (System.FilePath.mk path)
-  | "mcp-config" :: [] =>
-      printMcpConfig home opts
+      runPrune home args
   | "feedback-report" :: args =>
-      Beam.Cli.Feedback.run home opts args
+      Beam.Cli.Feedback.run installation.cliIdentity opts args
   | "serve" :: [] =>
-      serveBackend home opts .lean
-  | "serve" :: backend :: [] =>
-      serveBackend home opts (← parseBackendName backend)
+      serveProject runtime opts
   | "run-at" :: path :: version :: line :: character :: text =>
-      runLeanRunAt opts "run-at" path version line character text
+      runLeanRunAt runtime opts "run-at" path version line character text
   | "run-at-handle" :: path :: version :: line :: character :: text =>
-      runLeanRunAt opts "run-at-handle" path version line character text
+      runLeanRunAt runtime opts "run-at-handle" path version line character text
         (storeHandle := true)
   | "hover" :: path :: versionText :: line :: character :: [] =>
-      let root ← projectRoot opts .lean
       let version ← parseNatArg "version" versionText
       let line ← parseNatArg "line" line
       let character ← parseNatArg "character" character
+      let root ← projectRoot opts
       let action := "hover"
-      withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client =>
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
         callBrokerWithProgress root client
           (leanHoverRequest path version line character)
-          (leanHoverWaitSpec path line character action)
+          (leanHoverWaitSpec path line character action) opts.jsonOutputFormat
   | "signature-help" :: path :: versionText :: line :: character :: [] =>
-      let root ← projectRoot opts .lean
       let version ← parseNatArg "version" versionText
       let line ← parseNatArg "line" line
       let character ← parseNatArg "character" character
+      let root ← projectRoot opts
       let action := "signature-help"
-      withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client =>
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
         callBrokerWithProgress root client
           (leanSignatureHelpRequest path version line character)
-          (leanSignatureHelpWaitSpec path line character action)
+          (leanSignatureHelpWaitSpec path line character action) opts.jsonOutputFormat
   | "definition" :: path :: versionText :: line :: character :: [] =>
-      let root ← projectRoot opts .lean
       let version ← parseNatArg "version" versionText
       let line ← parseNatArg "line" line
       let character ← parseNatArg "character" character
+      let root ← projectRoot opts
       let action := "definition"
-      withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client =>
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
         callBrokerWithProgress root client
           (leanDefinitionRequest path version line character)
-          (leanDefinitionWaitSpec path line character action)
+          (leanDefinitionWaitSpec path line character action) opts.jsonOutputFormat
   | "references" :: path :: versionText :: line :: character :: extra =>
-      let root ← projectRoot opts .lean
       let version ← parseNatArg "version" versionText
       let line ← parseNatArg "line" line
       let character ← parseNatArg "character" character
       let includeDeclaration ← parseLeanReferencesArgs extra
+      let root ← projectRoot opts
       let action := "references"
-      withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client =>
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
         callBrokerWithProgress root client
           (leanReferencesRequest path version line character includeDeclaration)
-          (leanReferencesWaitSpec path line character action)
+          (leanReferencesWaitSpec path line character action) opts.jsonOutputFormat
   | "document-symbols" :: path :: versionText :: [] =>
-      let root ← projectRoot opts .lean
       let version ← parseNatArg "version" versionText
+      let root ← projectRoot opts
       let action := "document-symbols"
-      withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client =>
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
         callBrokerWithProgress root client
           (leanDocumentSymbolsRequest path version)
-          (leanDocumentSymbolsWaitSpec path action)
+          (leanDocumentSymbolsWaitSpec path action) opts.jsonOutputFormat
   | "workspace-symbols" :: queryParts =>
-      let root ← projectRoot opts .lean
       let query ←
         match joinTextArgs queryParts with
         | some query => pure query
-        | none => throw <| IO.userError "usage: lean-beam [--root PATH] workspace-symbols <query...>"
+        | none => throw <| commandUsageFailure ["workspace-symbols"]
+      let root ← projectRoot opts
       let action := "workspace-symbols"
-      withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client =>
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
         callBrokerWithProgress root client
           (leanWorkspaceSymbolsRequest query)
-          (leanWorkspaceSymbolsWaitSpec query action)
+          (leanWorkspaceSymbolsWaitSpec query action) opts.jsonOutputFormat
   | "goals" :: modeText :: path :: versionText :: line :: character :: [] =>
-      let root ← projectRoot opts .lean
       let mode ← parseLeanGoalsModeArg modeText
       let version ← parseNatArg "version" versionText
       let line ← parseNatArg "line" line
       let character ← parseNatArg "character" character
+      let root ← projectRoot opts
       let action := "goals"
-      withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client =>
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
         callBrokerWithProgress root client
           (leanGoalsRequest path version line character mode)
-          (leanGoalsWaitSpec path line character mode (some action))
-  | "todo" :: path :: versionText :: startLine :: startCharacter :: endLine :: endCharacter :: extra => do
-      let root ← projectRoot opts .lean
+          (leanGoalsWaitSpec path line character mode (some action)) opts.jsonOutputFormat
+  | "todo" :: path :: versionText :: rest => do
       let version ← parseNatArg "version" versionText
-      let startLine ← parseNatArg "startLine" startLine
-      let startCharacter ← parseNatArg "startCharacter" startCharacter
-      let endLine ← parseNatArg "endLine" endLine
-      let endCharacter ← parseNatArg "endCharacter" endCharacter
-      let (kinds?, suggest?) ← parseLeanTodoArgs extra
+      -- The range is optional: four positional numbers before any option.
+      let (range?, extra) ← match rest with
+        | startLine :: startCharacter :: endLine :: endCharacter :: extra =>
+            if [startLine, startCharacter, endLine, endCharacter].all (!·.startsWith "--") then
+              pure (some ({
+                start := {
+                  line := ← parseNatArg "startLine" startLine
+                  character := ← parseNatArg "startCharacter" startCharacter
+                }
+                «end» := {
+                  line := ← parseNatArg "endLine" endLine
+                  character := ← parseNatArg "endCharacter" endCharacter
+                }
+              } : Lean.Lsp.Range), extra)
+            else
+              pure (none, rest)
+        | _ => pure (none, rest)
+      let kinds? ← parseLeanTodoArgs extra
+      let root ← projectRoot opts
       let action := "todo"
-      withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client =>
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
         callBrokerWithProgress root client
-          (leanTodoRequest path version startLine startCharacter endLine endCharacter kinds? suggest?)
-          (leanTodoWaitSpec path startLine startCharacter endLine endCharacter action)
+          (leanTodoRequest path version range? kinds?)
+          (leanTodoWaitSpec path range? action)
+          opts.jsonOutputFormat
   | "run-with" :: path :: args =>
-      runLeanRunWith opts "run-with" path args
+      runLeanRunWith runtime opts "run-with" path args
   | "run-with-linear" :: path :: args =>
-      runLeanRunWith opts "run-with-linear" path args
+      runLeanRunWith runtime opts "run-with-linear" path args
         (linear := true)
   | "release" :: path :: args =>
-      runLeanRelease opts "release" path args
+      runLeanRelease runtime opts "release" path args
   | "save" :: path :: extra => do
-      let root ← projectRoot opts .lean
       let diagnosticScope ← parseLeanSaveArgs extra
+      let root ← projectRoot opts
       let action := "save"
-      withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client =>
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
         callBrokerWithProgress root client
           (leanSaveRequest path diagnosticScope)
-          (leanSaveWaitSpec path (action? := some action))
+          (leanSaveWaitSpec path (action? := some action)) opts.jsonOutputFormat
   | "update" :: path :: [] =>
-      let root ← projectRoot opts .lean
-      withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client =>
-        callBroker root client <| leanUpdateRequest path
+      let root ← projectRoot opts
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
+        callBroker root client (leanUpdateRequest path) opts.jsonOutputFormat
   | "sync" :: path :: extra => do
-      let root ← projectRoot opts .lean
       let diagnosticScope ← parseLeanSyncArgs extra
+      let root ← projectRoot opts
       let action := "sync"
-      withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client =>
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
         callBrokerWithProgress root client
           (leanSyncRequest path diagnosticScope)
-          (syncWaitSpec path action)
+          (syncWaitSpec path action) opts.jsonOutputFormat
   | "refresh" :: path :: extra => do
-      let root ← projectRoot opts .lean
       let diagnosticScope ← parseLeanRefreshArgs extra
+      let root ← projectRoot opts
       let action := "refresh"
-      withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client =>
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
         callBrokerWithProgress root client
           (leanRefreshRequest path diagnosticScope)
-          (refreshWaitSpec path action)
+          (refreshWaitSpec path action) opts.jsonOutputFormat
   | "close" :: path :: [] =>
-      let root ← projectRoot opts .lean
-      withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client =>
-        callBroker root client <| leanCloseRequest path
+      let root ← projectRoot opts
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
+        callBroker root client (leanCloseRequest path) opts.jsonOutputFormat
   | "close-save" :: path :: extra =>
-      let root ← projectRoot opts .lean
       let diagnosticScope ← parseLeanCloseSaveArgs extra
+      let root ← projectRoot opts
       let action := "close-save"
-      withProjectDaemon root .lean (explicitControlDir? := opts.explicitControlDir?) fun client =>
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
         callBrokerWithProgress root client
           (leanCloseSaveRequest path diagnosticScope)
-          (leanSaveWaitSpec path (closeAfter := true) (action? := some action))
-  | "rocq-goals-after" :: path :: line :: character :: text =>
-      let root ← projectRoot opts .rocq
-      withProjectDaemon root .rocq (explicitControlDir? := opts.explicitControlDir?) fun client => do
-        let version ← updateVersionForRocqGoals root client path
-        callBroker root client {
-          payload := .goals {
-            backend := .rocq
-            path
-            version
-            line := ← parseNatArg "line" line
-            character := ← parseNatArg "character" character
-            mode? := some .after
-            compact? := some false
-            ppFormat? := some .str
-            text? := joinTextArgs text
-          }
-        }
-  | "rocq-goals-prev" :: path :: line :: character :: text =>
-      let root ← projectRoot opts .rocq
-      withProjectDaemon root .rocq (explicitControlDir? := opts.explicitControlDir?) fun client => do
-        let version ← updateVersionForRocqGoals root client path
-        callBroker root client {
-          payload := .goals {
-            backend := .rocq
-            path
-            version
-            line := ← parseNatArg "line" line
-            character := ← parseNatArg "character" character
-            mode? := some .before
-            compact? := some false
-            ppFormat? := some .str
-            text? := joinTextArgs text
-          }
-        }
+          (leanSaveWaitSpec path (closeAfter := true) (action? := some action)) opts.jsonOutputFormat
   | "doctor" :: [] =>
-      doctor home opts .lean
-  | "doctor" :: backend :: [] =>
-      doctor home opts (← parseBackendName backend)
+      doctor home installation.doctorLines opts
+  | "doctor" :: ["--json"] =>
+      doctor home installation.doctorLines opts (json := true)
+  | "doctor" :: ["--help"] =>
+      IO.println ((commandUsage? "doctor").getD "lean-beam doctor [--json]")
   | "open-files" :: [] =>
-      let root ← projectRootAny opts
-      withExistingProjectDaemon root (explicitControlDir? := opts.explicitControlDir?) fun client =>
-        callBroker root client Request.openDocs
+      let root ← inspectionRoot opts
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
+        callBroker root client Request.openDocs opts.jsonOutputFormat
   | "cancel" :: requestId :: [] =>
-      let root ← projectRootAny opts
-      withExistingProjectDaemon root (explicitControlDir? := opts.explicitControlDir?) fun client =>
-        callBroker root client <| Request.cancel requestId
+      let root ← inspectionRoot opts
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
+        callBroker root client (Request.cancel requestId) opts.jsonOutputFormat
   | "stats" :: [] =>
-      let root ← projectRootAny opts
-      withExistingProjectDaemon root (explicitControlDir? := opts.explicitControlDir?) fun client =>
-        callBroker root client Request.stats
+      let root ← inspectionRoot opts
+      withProjectDaemon runtime.attachment root (explicitControlDir? := opts.explicitControlDir?) fun client =>
+        callBroker root client Request.stats opts.jsonOutputFormat
   | "status" :: [] =>
       sessionStatus opts
   | "stop" :: [] =>
-      stopProjectSession opts
+      stopProjectSession runtime opts
   | "recover" :: args =>
-      recoverProjectSession opts args
-  | _ =>
-      throw <| IO.userError usage
+      recoverProjectSession runtime opts args
+  | args => throw <| commandUsageFailure args
+
+/-- Give local parser failures the relevant command syntax without changing broker failures. -/
+def runCommand (installation : Installation) (opts : CliOptions) : CliM UInt32 := do
+  try
+    match opts.args with
+    | "doctor" :: "clients" :: args => ClientDoctor.command opts args
+    | _ => dispatchCommand installation opts; return 0
+  catch failure =>
+    if failure.exitCode == 2 && failure.usage?.isNone then
+      throw { failure with
+        usage? := opts.args.head?.bind commandUsage?
+        jsonOutputFormat := opts.jsonOutputFormat
+      }
+    else throw { failure with jsonOutputFormat := opts.jsonOutputFormat }
 
 end Beam.Cli

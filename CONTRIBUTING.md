@@ -24,6 +24,8 @@ Keep source-of-truth boundaries clear:
 
 - user setup, supported toolchains, first CLI use, MCP setup, installer locations, and offline notes
   belong in [docs/SETUP.md](docs/SETUP.md)
+- upgrade, toolchain-change, session-recovery, and pruning procedures belong in
+  [docs/MAINTENANCE.md](docs/MAINTENANCE.md)
 - public beta scope, limitations, and direction belong in [docs/STATUS.md](docs/STATUS.md)
 - exact MCP implementation, protocol, tool-list, and conformance notes belong in
   [docs/MCP.md](docs/MCP.md)
@@ -105,6 +107,11 @@ scripts/pr-message.sh
 Use the emitted title/body scaffold as the public PR metadata. Do not hand-roll the PR body from
 local status notes or validation transcripts.
 
+When the combined upstream job is insufficient for a macOS-sensitive change, use
+`python3 scripts/extended-ci.py --wait` from a clean, committed worktree before marking the PR ready.
+See [extended fork CI](docs/TESTING.md#extended-fork-ci) for setup and how to associate a result with
+the exact PR revision.
+
 Guidelines:
 
 - use the commit convention for the PR title: `<type>: <subject>`
@@ -137,12 +144,18 @@ Use the smallest relevant suite first:
 
 - `bash tests/test-lsp.sh`: the full LSP/plugin surface, including all registered LSP methods
 - `bash tests/test-beam-fast.sh`: Beam broker stream, barrier, and request-contract changes
+- `python3 tests/test-mcp-stdio.py --iterations 1 --restart-cycles 1 --timeout 60`: focused MCP stdio
+  lifecycle and workspace-routing coverage
 - `bash tests/test-beam-slow.sh`: Beam wrapper, save replay, and bundle-resolution changes
-- `bash tests/test-beam-install.sh`: installer, runtime layout, and `doctor` / `validated-toolchains`
+- `bash tests/test-beam-install.sh`: installer, complete runtime layout, immutable reuse, and `doctor`
 - `bash tests/test-beam-toolchain-compat.sh <toolchain>`: supported-toolchain bundle validation
-- `bash tests/test-beam-rocq.sh`: Rocq broker and wrapper changes
 - `bash tests/test-beam.sh`: aggregate default Beam surface
 - `bash tests/test-maintainer.sh`: maintainer harness and defensive-validation helpers
 - `bash scripts/lint-shell.sh`: shell wrappers, installer, and shell tests
+
+Focused stdio, wrapper, and save scripts require `BEAM_TEST_INSTALLATION` to name a concrete
+constructed installation containing their project targets. `tests/test-beam-slow.sh` constructs
+that installation automatically; see [the test fixture guidance](docs/TESTING.md#beam-surface) for
+focused runs.
 
 More detail lives in [docs/TESTING.md](docs/TESTING.md).

@@ -51,6 +51,21 @@ Each request should behave like an isolated sandbox:
 - never leak internal mutable state through the base API
 - discard derived execution state unless the request explicitly stores a follow-up handle
 
+## Cancellation Policy
+
+Request cancellation is currently **soft (cooperative)** across Beam. Observe it at safe boundaries;
+do not promise immediate interruption, rollback, or a universal completion deadline. An active
+effect may need to settle before the request releases its resources or reports cancellation.
+
+- cancellation signalling or a cancelled response is not proof that a producer has stopped
+- retain ownership and cleanup obligations until settlement is established
+- respect each operation's commit boundary; cancellation cannot undo a committed effect
+- do not terminate a healthy shared backend solely to make request cancellation immediate
+- treat forced shutdown and genuine delivery failure separately from ordinary cancellation
+
+More responsive cancellation is future work, not a current guarantee or a reason to weaken safety.
+See the [current caller contract](docs/STATUS.md#soft-cancellation).
+
 ## Testing Priorities
 
 Tests matter more than cleverness.
@@ -75,17 +90,18 @@ If a behavior is subtle, encode it in tests before optimizing it.
   async/pending boundaries, and stringify only at transport, CLI, or diagnostic display edges
 - do not add useless backward compatibility support; this pre-stable project has no legacy users, so
   remove obsolete aliases, inferred envelope shapes, and compatibility branches unless they support
-  an explicitly listed Lean/Rocq/tooling/protocol version or another target named in
+  an explicitly listed Lean/tooling/protocol version or another target named in
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)
 
 ## Skill Boundaries
 
-Keep the Lean and Rocq skills fully separate.
+The `lean-beam` skill is Lean-only. Rocq integration and its skill belong to the separate
+[rocq-beam](https://github.com/ejgallego/rocq-beam) project; do not introduce a shared skill layer between the projects.
 
-- `lean-beam` must stay Lean-only and must not require Rocq setup or Rocq concepts
-- `rocq-beam` must stay Rocq-only and must not require Lean-specific workflow guidance
-- do not introduce a shared skill helper, common skill file, or mixed Lean/Rocq skill layer
-- if a short instruction is needed in both skills, duplicate it instead of coupling the two skills
+Keep the loaded `skills/lean-beam/SKILL.md` and MCP discovery text concise. Move optional workflow
+details to `skills/lean-beam/references/` and shared MCP guidance to server instructions. Each tool
+description must still make its effects and important limits clear when read on its own. Stay within
+the budgets enforced by `tests/test-skill-budget.py` and `BeamTest.Broker.McpProjectionTest`.
 
 ## Public Writing
 
@@ -105,33 +121,40 @@ The repo includes:
 
 - `lake exe beam-daemon`
 - `lake exe beam-daemon-smoke-test`
-- `lake exe beam-daemon-rocq-smoke-test`
 - [scripts/lean-beam](scripts/lean-beam)
-- [scripts/codex-harness.sh](scripts/codex-harness.sh)
-- [scripts/codex-session-start.sh](scripts/codex-session-start.sh)
+- [scripts/task-harness.sh](scripts/task-harness.sh)
+- [scripts/with-beam-lake-cache](scripts/with-beam-lake-cache)
 - [scripts/validate-defensive.sh](scripts/validate-defensive.sh)
 
-The Codex harness scripts are maintainer workflow helpers for this repository. They are not part of
-the public `lean-beam` API or the installed skill surface.
+The task harness and cache scripts are maintainer workflow helpers for this repository. They are
+not part of the public `lean-beam` API or the installed skill surface.
 
 When working locally:
 
-- start new Codex tasks from `./scripts/codex-harness.sh session start <task-id>` so the task runs
-  in a dedicated git worktree instead of the primary checkout
-- let the harness keep its default persistent worktree root under
-  `<repo>/.codex-worktrees/lean-beam`; do not place long-lived task worktrees under `/tmp`
+- choose your worktree entrypoint by current checkout:
+  - from the primary checkout: run `./scripts/task-harness.sh start <task-id>` (or `start --resume <task-id>`) and enter the printed path
+  - inside an existing task checkout: run `./scripts/task-harness.sh check` before editing
+  - inside a clean detached tool-created worktree: run `./scripts/task-harness.sh adopt <task-id>` (defaults to `HEAD`; pass an explicit base ref such as `origin/main` to switch)
+- let the harness keep its default persistent worktree root under `<repo>/.worktrees`; do not place
+  long-lived task worktrees under `/tmp`
+- run ordinary local Lake builds through `./scripts/with-beam-lake-cache COMMAND [ARG...]` so
+  same-toolchain worktrees share hardlinked Lake artifacts
+- remove a clean finished task worktree with `./scripts/task-harness.sh drop <task-id>`; `drop`
+  preserves the task branch and refuses uncommitted or untracked changes (ignored build caches such
+  as `.lake` and `.beam` are removed with the checkout)
 - keep destructive shell cleanup scoped to owned temp/worktree paths; do not use broad `rm` or
   `rm -rf` against repo-local `.beam`, install caches, or user homes as part of normal workflows
 - for LSP request / handle / scenario changes, run `bash tests/test-lsp.sh`
 - for Beam broker protocol / stream / barrier changes, run `bash tests/test-beam-fast.sh` first
+- for MCP stdio lifecycle or workspace-routing changes, also run
+  `python3 tests/test-mcp-stdio.py --iterations 1 --restart-cycles 1 --timeout 60`; the slow suite
+  owns the longer stdio stress run
 - for Beam wrapper / install / bundle-resolution changes, also run `bash tests/test-beam-slow.sh`
 - for supported Lean toolchain changes, add `bash tests/test-beam-toolchain-compat.sh <toolchain>`
-- for Rocq broker / wrapper changes, use `bash tests/test-beam-rocq.sh`
 - for risky local install / wrapper validation, prefer `bash scripts/validate-defensive.sh` so slow
   suites run in a cloned `/tmp` sandbox with fake homes and guarded path operations
 - use `bash tests/test-beam.sh` when you want the aggregate default Beam suite
 - prefer the wrapper over raw LSP when the task fits
-- use Rocq only through `coq-lsp`
 - if a file is open in the broker, do not edit it out of band
 - if Lean reports stale or rebuild trouble unexpectedly, stop and surface it loudly
 
@@ -139,6 +162,12 @@ When working locally:
 
 - Before opening or editing a PR, run `scripts/pr-message.sh` and use the emitted title/body
   scaffold as the source of truth.
+- For macOS-sensitive changes to CI, native helpers, wrappers, installation, bundle resolution, or
+  supported toolchains, request the extended fork matrix when the combined upstream job is
+  insufficient: commit the task worktree, then run `python3 scripts/extended-ci.py --wait`.
+  The helper uses `ejgallego/lean-beam-ci-macos` by default. See
+  [extended CI guidance](docs/TESTING.md#extended-fork-ci) for fork setup and result handling.
+  Check that its reported commit matches the PR head before using the result to mark a PR ready.
 - Keep the public PR title/body suitable as the final squash commit message.
 - Start PR bodies with a short paragraph beginning `This PR ...`; summarize the problem and useful
   outcome instead of pasting local status notes.
@@ -155,4 +184,3 @@ Helpful repo docs:
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
 - [docs/TESTING.md](docs/TESTING.md)
 - [skills/lean-beam/SKILL.md](skills/lean-beam/SKILL.md)
-- [skills/rocq-beam/SKILL.md](skills/rocq-beam/SKILL.md)

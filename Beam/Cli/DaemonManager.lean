@@ -8,13 +8,14 @@ import Lean
 import Beam.Broker.Client
 import Beam.Broker.Transport
 import Beam.Cli.DaemonConfig
+import Beam.Cli.Args
 import Beam.Cli.Lock
-import Beam.Cli.Project
 import Beam.Daemon.Debug
 import Beam.Daemon.Paths
 import Beam.Daemon.Registry
 import Beam.Daemon.Startup
 import Beam.StderrCapture
+import Beam.OwnedProcess
 import Beam.System
 
 open Lean
@@ -44,13 +45,7 @@ private def projectControlLockTimeoutMs : IO Nat := do
           "invalid BEAM_CONTROL_LOCK_TIMEOUT_MS value '0': expected a positive timeout"
       pure timeoutMs
 
-/--
-Run `act` while holding the per-project daemon control lock.
-
-Project control operations should fail with owner diagnostics instead of waiting forever behind a
-live but stuck wrapper process. Longer bundle build locks intentionally use the lower-level
-unbounded lock helper.
--/
+/-- Paths for a project's daemon control directory and registry record. -/
 private structure ProjectControl where
   dir : System.FilePath
   registry : System.FilePath
@@ -59,7 +54,7 @@ private def projectControl
     (root : System.FilePath)
     (explicitControlDir? : Option System.FilePath := none) : IO ProjectControl := do
   let dir ← controlDirFor root explicitControlDir?
-  pure { dir, registry := dir / "beam-daemon.json" }
+  pure { dir, registry := registryPathIn dir }
 
 private def rejectControlDirObservation
     (dir : System.FilePath)
@@ -89,7 +84,8 @@ it. The directory is ready before Beam creates its lock or any capability-bearin
 private def preparePrivateControlDir (dir : System.FilePath) : IO Unit := do
   Beam.ensurePrivateDir "Beam session directory" dir
 
-/-- Supply project registry mutation only for the dynamic extent of the project control lock. -/
+/-- Supply project registry mutation only while holding the project control lock, with a bounded
+wait for acquisition. -/
 private def withProjectControl
     (root : System.FilePath)
     (act : ProjectControl → IO α)
@@ -181,6 +177,15 @@ private def writePrivateFileAtomically
 private def openPrivateFileAtomically
     (dir : System.FilePath)
     (leaf stem : String) : IO IO.FS.Handle := do
+  if System.Platform.isWindows then
+    -- CRT handles cannot be renamed while open. Owner admission holds the control lock and the
+    -- parent has a private DACL; replace the old log, then create its new inode exclusively.
+    -- Retain that exact handle so later writes never reopen or follow a replaced path.
+    let path := dir / leaf
+    if ← path.pathExists then IO.FS.removeFile path
+    let handle ← IO.FS.Handle.mk path .writeNew
+    IO.setAccessRights path { user := { read := true, write := true } }
+    return handle
   let (tmp, handle) ← createPrivateTempFile dir stem
   try
     IO.FS.rename tmp (dir / leaf)
@@ -219,7 +224,7 @@ private def sameRegistryGeneration (left right : SessionDescriptor) : Bool :=
 private def removeRegistryGeneration (control : ProjectControl) (entry : SessionDescriptor) : IO Unit := do
   match ← readRegistryAt control.registry with
   | .current current =>
-      if sameRegistryGeneration current entry then
+      if sameRegistryGeneration current entry && current.lifecycle == .draining then
         removeRegistry control
   | .absent | .invalid _ => pure ()
 
@@ -239,10 +244,23 @@ def requestDaemonShutdown
     }
     requestTimeoutMs (fun _ => pure ()) (.wrapper identity)
 
+/-- A failed endpoint probe never establishes producer settlement. Only connection establishment
+failure before delivery began retains the existing independent-operator recovery path. -/
+inductive ProbeFailureDisposition where
+  | manualRecoveryRequired
+  | unresponsive
+  deriving BEq, Repr
+
+def probeFailureDisposition (failure : BrokerClientFailure) : ProbeFailureDisposition :=
+  match failure.cause, failure.delivery with
+  | .transport .connect _, .notSent => .manualRecoveryRequired
+  | _, _ => .unresponsive
+
 inductive RegistryUnsafeReason where
   | endpointProbeFailed (failure : BrokerClientFailure)
   | wrongEndpointRoot (daemonRoot : String)
   | wrongGeneration (daemonRoot : String)
+  | shutdownUnconfirmed
   deriving Repr
 
 inductive RegistryBlocker where
@@ -252,9 +270,10 @@ inductive RegistryBlocker where
 inductive RegistryObservation where
   | absent
   | live (entry : SessionDescriptor)
-  | draining (entry : SessionDescriptor)
   | selectorMismatch (entry : SessionDescriptor)
   | recoveryRequired (blocker : RegistryBlocker)
+  /-- The endpoint did not validate; this includes incomplete or malformed replies. -/
+  | unresponsive (entry : SessionDescriptor) (failure : BrokerClientFailure)
 
 /-- Descriptor selection without a separate endpoint probe. Ordinary project calls use this
 read-only boundary, verify the generation through the request connection's greeting, and then send
@@ -278,12 +297,13 @@ private def selectProjectRegistryAt
         return .draining entry
       pure <| .selected entry
 
-private def observeProjectRegistryAt
-    (root registry : System.FilePath) : IO RegistryObservation := do
-  match ← selectProjectRegistryAt root registry with
+private def observeRegistrySelection
+    (root : System.FilePath) (selection : RegistrySelection) : IO RegistryObservation := do
+  match selection with
   | .absent => pure .absent
   | .invalid problem => pure <| .recoveryRequired (.invalid problem)
-  | .draining entry => pure <| .draining entry
+  | .draining entry =>
+      pure <| .recoveryRequired (.unusable entry .shutdownUnconfirmed)
   | .selectorMismatch entry => pure <| .selectorMismatch entry
   | .selected entry =>
       let endpoint := registryEndpoint entry
@@ -291,11 +311,17 @@ private def observeProjectRegistryAt
           entry.identity entry.capability with
       | .exact => pure <| .live entry
       | .probeFailed failure =>
-          pure <| .recoveryRequired (.unusable entry (.endpointProbeFailed failure))
+          pure <| match probeFailureDisposition failure with
+          | .manualRecoveryRequired => .recoveryRequired (.unusable entry (.endpointProbeFailed failure))
+          | .unresponsive => .unresponsive entry failure
       | .wrongRoot daemonRoot =>
           pure <| .recoveryRequired (.unusable entry (.wrongEndpointRoot daemonRoot))
       | .wrongGeneration daemonRoot =>
           pure <| .recoveryRequired (.unusable entry (.wrongGeneration daemonRoot))
+
+private def observeProjectRegistryAt
+    (root registry : System.FilePath) : IO RegistryObservation := do
+  observeRegistrySelection root (← selectProjectRegistryAt root registry)
 
 private def observeProjectControl
     (root : System.FilePath)
@@ -350,7 +376,8 @@ private structure DaemonFailureIncident where
 private def daemonFailureIncidentSchemaVersion : Nat :=
   1
 
-private def daemonFailureIncidentKind? : BrokerClientFailure → Option String
+private def daemonFailureIncidentKind? (failure : BrokerClientFailure) : Option String :=
+  match failure.cause with
   | .transport _ _ => some "brokerTransportFailure"
   | .invalidResponse _ => some "invalidBrokerResponse"
   | .streamCallback _ => none
@@ -380,17 +407,9 @@ private def writeDaemonFailureIncident?
     unless (← Beam.observePrivateDir control) == .privateDir do
       return none
     let dir ← daemonFailureIncidentDirFor root explicitControlDir?
-    match ← Beam.observePrivateDir dir with
-    | .privateDir => pure ()
-    | .absent =>
-        -- The control directory was observed above, but can disappear before this call. Creating
-        -- one leaf is intentional: unlike `createDirAll`, it cannot recreate a deleted project.
-        IO.FS.createDir dir
-        IO.setAccessRights dir Beam.privateDirRights
-        Beam.requirePrivateDir "Beam daemon incident directory" dir
-          (← Beam.observePrivateDir dir)
-    | observation =>
-        Beam.requirePrivateDir "Beam daemon incident directory" dir observation
+    -- Create only one private leaf: a deleted control directory or project must stay deleted.
+    Beam.requirePrivateDir "Beam daemon incident directory" dir
+      (← Beam.preparePrivateDirLeaf dir)
     let registryFile ← registryPathFor root explicitControlDir?
     let registryRead ← readRegistryAt registryFile
     let registry := registryRead.entry?
@@ -457,20 +476,14 @@ private def daemonStartupFailure
   else
     pure msg
 
-private abbrev daemonStdio : IO.Process.StdioConfig where
-  stdin := .piped
-  stdout := .piped
-  stderr := .piped
-
 private structure StartedDaemon where
-  child : IO.Process.Child daemonStdio
+  child : Beam.OwnedProcess.Child
   stderrCapture : Beam.StderrCapture
 
 private partial def waitForDaemonChildExit
-    {cfg : IO.Process.StdioConfig}
-    (child : IO.Process.Child cfg)
+    (child : Beam.OwnedProcess.Child)
     (tries : Nat := 20) : IO (Option UInt32) := do
-  match ← child.tryWait with
+  match ← child.exitCode? with
   | some exitCode => pure <| some exitCode
   | none =>
       if tries == 0 then
@@ -480,26 +493,19 @@ private partial def waitForDaemonChildExit
         waitForDaemonChildExit child (tries - 1)
 
 private def terminateDaemonChild
-    {cfg : IO.Process.StdioConfig}
-    (child : IO.Process.Child cfg) : IO Bool := do
-  try
-    match ← child.tryWait with
-    | some _ => pure true
-    | none =>
-        child.kill
-        pure (← waitForDaemonChildExit child).isSome
-  catch _ =>
-    pure false
+    (child : Beam.OwnedProcess.Child) : IO Bool := do
+  return (← (← child.settle (some 20)).requireExit.toBaseIO).isOk
 
 private def finishDaemonLogDrain
     (capture : Beam.StderrCapture)
     (leaderReaped : Bool) : IO Beam.StderrCaptureOutcome := do
   if leaderReaped then
-    capture.finishAfterWriterExit
+    capture.awaitCompletion
   else
     pure .pipeStillOpen
 
 private def terminateStartedDaemon (started : StartedDaemon) : IO Unit := do
+  started.child.stdin.close
   let leaderReaped ← terminateDaemonChild started.child
   discard <| finishDaemonLogDrain started.stderrCapture leaderReaped
 
@@ -510,19 +516,14 @@ private def daemonStartupLogLimit : Nat :=
   64 * 1024
 
 private def validateDaemonStartupLog (logPath : System.FilePath) : IO Unit := do
-  try
-    let metadata ← logPath.symlinkMetadata
-    match metadata.type with
-    | .file => pure ()
-    | .symlink =>
-        throw <| IO.userError <|
-          s!"unsafe Beam daemon startup log {logPath}: symbolic links are not accepted"
-    | .dir | .other =>
-        throw <| IO.userError <|
-          s!"unsafe Beam daemon startup log {logPath}: expected a regular file"
-  catch
-  | .noFileOrDirectory .. => pure ()
-  | err => throw err
+  match ← Beam.observeEntry logPath with
+  | .absent | .file => pure ()
+  | .symlink | .junction =>
+      throw <| IO.userError <|
+        s!"unsafe Beam daemon startup log {logPath}: symbolic links are not accepted"
+  | .directory | .reparse _ | .other =>
+      throw <| IO.userError <|
+        s!"unsafe Beam daemon startup log {logPath}: expected a regular file"
 
 private def startDaemon
     (desired : DesiredConfig)
@@ -536,20 +537,14 @@ private def startDaemon
     "--config-hash", identity.configHash,
     "--session-owner-stdin",
     "--port", "0"
-  ] ++ desired.backends.daemonArgs
+  ]
   let some logDir := logPath.parent
     | throw <| IO.userError s!"Beam daemon startup log has no parent directory: {logPath}"
   let some logLeaf := logPath.fileName
     | throw <| IO.userError s!"Beam daemon startup log has no file name: {logPath}"
   validateDaemonStartupLog logPath
   let logHandle ← openPrivateFileAtomically logDir logLeaf "beam-daemon-startup"
-  let child ← IO.Process.spawn {
-    toStdioConfig := daemonStdio
-    cmd := desired.daemonBin.toString
-    args
-    cwd := some desired.root
-    setsid := true
-  }
+  let child ← Beam.OwnedProcess.spawn desired.runtime.daemonBin.toString args (some desired.root)
   let stderrCapture ←
     try
       let written ← IO.mkRef 0
@@ -562,14 +557,13 @@ private def startDaemon
           logHandle.flush
           written.set (count + keep)
         pure (count + keep < daemonStartupLogLimit)
-      Beam.StderrCapture.start child.stderr daemonStderrTailLimit (some sink)
+      Beam.StderrCapture.startWithReader child.stderr.readSome daemonStderrTailLimit (some sink)
     catch err =>
       discard <| terminateDaemonChild child
       throw err
   let started : StartedDaemon := { child, stderrCapture }
   try
-    child.stdin.putStrLn capability
-    child.stdin.flush
+    child.stdin.writeAll (capability ++ "\n").toUTF8
     pure started
   catch err =>
     -- Once spawned, the retained child handle owns the whole setsid process group. Do not leak
@@ -590,7 +584,7 @@ private partial def waitForDaemonReadyUntil
     match result with
     | .ok line => pure <| Beam.Daemon.StartupReady.decodeLine identity line
     | .error err => pure <| .error s!"could not read Beam daemon readiness: {err}"
-  else if (← started.child.tryWait).isSome then
+  else if (← started.child.exitCode?).isSome then
     pure <| .error "Beam daemon process exited before reporting readiness"
   else if (← IO.monoNanosNow) >= deadlineNanos then
     pure <| .error "Beam daemon did not report readiness before timeout"
@@ -602,7 +596,7 @@ private def waitForDaemonReady
     (started : StartedDaemon)
     (identity : DaemonIdentity) : IO (Except String Transport.Endpoint) := do
   let readyTask ← IO.asTask (prio := Task.Priority.dedicated) <|
-    Beam.Daemon.StartupReady.readLine started.child.stdout
+    Beam.Daemon.StartupReady.readLineWith started.child.stdout.readSome
   let deadlineNanos := (← IO.monoNanosNow) + daemonStartupTimeoutMs * 1000000
   try
     let result ← waitForDaemonReadyUntil started identity readyTask deadlineNanos
@@ -657,9 +651,10 @@ private def registryEntryFor
     pid
     ownerPid := ownerPid.toNat
     port
-    workspace := desired.backends.toWorkspaceBinding projectDaemonWorkspaceId desired.root
+    workspace := RuntimeDescription.toWorkspaceBinding desired.runtime projectDaemonWorkspaceId desired.root
     configHash := identity.configHash
-    daemonBin := desired.daemonBin.toString
+    daemonBin := desired.runtime.daemonBin.toString
+    installationRoot := desired.runtime.identity.installation.toString
     startedAt := ← Beam.utcTimestamp
   }
 
@@ -676,12 +671,12 @@ private def startDaemonEntry
     try
       match ← waitForDaemonReady started identity with
       | .ok endpoint =>
-          if (← started.child.tryWait).isSome then
-            pure <| .error "Beam daemon exited immediately after reporting readiness"
+          if (← started.child.exitCode?).isSome then
+            pure <| Except.error "Beam daemon exited immediately after reporting readiness"
           else
             let entry ← registryEntryFor desired identity capability started.child.pid.toNat endpoint
-            pure (.ok entry)
-      | .error detail => pure (.error detail)
+            pure (Except.ok entry)
+      | .error detail => pure (Except.error detail)
     catch err =>
       terminateStartedDaemon started
       throw err
@@ -691,32 +686,6 @@ private def startDaemonEntry
   | .error detail =>
       terminateStartedDaemon started
       throw <| IO.userError (← daemonStartupFailure logPath detail)
-
-def desiredConfig (home root : System.FilePath) (required : Backend) : IO DesiredConfig := do
-  match required with
-  | .lean =>
-      unless ← hasLeanProject root do
-        throw <| IO.userError s!"could not resolve Lean Beam daemon config for {root}"
-      let toolchain ← leanToolchain root
-      let (bundle, bundleId) ← ensureToolchainBundle root home toolchain
-      ensureLeanBundleExists bundle
-      let lean : LeanBackendConfig := {
-        command := ← leanBin root
-        plugin := bundle.plugin
-        toolchain
-        bundleId
-      }
-      let rocq? ←
-        if ← hasRocqProject root then
-          let command? ← maybeRocqCmd root
-          pure <| command?.map fun command => ({ command } : RocqBackendConfig)
-        else
-          pure none
-      pure { root, backends := .lean lean rocq?, daemonBin := bundle.daemon }
-  | .rocq =>
-      let rocq : RocqBackendConfig := { command := ← rocqCmd root }
-      let daemonBin ← ensureDefaultDaemon home
-      pure { root, backends := .rocq rocq, daemonBin }
 
 structure ProjectDaemonClient where
   endpoint : Transport.Endpoint
@@ -746,23 +715,9 @@ def ProjectDaemonClient.ofSessionDescriptor
     controlDir
   }
 
-private def workspaceSupportsBackend (workspace : WorkspaceBinding) : Backend → Bool
-  | .lean => workspace.leanCmd?.isSome && workspace.plugin?.isSome
-  | .rocq => workspace.rocqCmd?.isSome
-
-private def validateWorkspaceBackend
-    (root : System.FilePath)
-    (entry : SessionDescriptor)
-    (backend? : Option Backend) : Except String Unit := do
-  if let some backend := backend? then
-    unless workspaceSupportsBackend entry.workspace backend do
-      throw <|
-        s!"the owned Beam session for {root} does not provide the {toJson backend |>.compress} backend; " ++
-        "interrupt its foreground owner and start a session configured for that backend"
-
 def RegistryUnsafeReason.message : RegistryUnsafeReason → String
   | .endpointProbeFailed failure =>
-      match failure with
+      match failure.cause with
       | .transport .connect _ =>
           s!"the recorded daemon endpoint is unavailable: {failure.detail}"
       | .transport .send _ | .transport .receive _ | .invalidResponse _ | .streamCallback _
@@ -771,25 +726,17 @@ def RegistryUnsafeReason.message : RegistryUnsafeReason → String
   | .wrongEndpointRoot daemonRoot => s!"the recorded endpoint serves another root: {daemonRoot}"
   | .wrongGeneration daemonRoot =>
       s!"the recorded endpoint serves another Beam generation for {daemonRoot}"
+  | .shutdownUnconfirmed => "shutdown was requested, but its completion is unconfirmed"
 
-private def activeOwnerMessage (root : System.FilePath) : String :=
-  s!"Beam session for {root} is already owned by a foreground process; " ++
-    "interrupt that 'lean-beam serve' process before starting another owner"
-
-private def configMismatchMessage
-    (root : System.FilePath)
-    (sessionDir : System.FilePath)
-    (entry : SessionDescriptor)
-    (expectedHash : String)
-    (backend : Backend) : String :=
-  s!"the live Beam session for {root} uses configuration {entry.configHash}, " ++
-    s!"but this command requires {expectedHash}; the current owner was preserved. " ++
-    "Interrupt its foreground owner, then start a new one with the desired configuration:\n" ++
-    wrapperSessionCommand root sessionDir (.serve backend)
-
-private def drainingOwnerMessage (root : System.FilePath) (entry : SessionDescriptor) : String :=
-  s!"Beam session {entry.daemonId} for {root} is draining; " ++
-    "wait for its foreground owner to exit before starting or attaching to another session"
+private def existingSessionFailure (root sessionDir : System.FilePath)
+    (entry : SessionDescriptor) (requestedConfigHash : String) : CliFailure :=
+  let mismatch := if entry.configHash == requestedConfigHash then "" else
+    s!" Its recorded configuration {entry.configHash} differs from requested configuration {requestedConfigHash}."
+  (CliFailure.setup <|
+    s!"An existing Beam session descriptor for {root} prevents starting another owner.{mismatch} " ++
+    "Inspect the recorded session:").withRemedy (wrapperSessionCommand root sessionDir .status)
+      [("generation", toJson entry.daemonId), ("recordedConfigHash", toJson entry.configHash),
+        ("requestedConfigHash", toJson requestedConfigHash)]
 
 def sessionSelectorMismatchMessage
     (root sessionDir : System.FilePath)
@@ -797,14 +744,15 @@ def sessionSelectorMismatchMessage
   let recordedRoot := entry.workspace.root
   s!"sessionSelectorMismatch: selected workspace {root}, but Beam session {entry.daemonId} " ++
     s!"in {sessionDir} belongs to workspace {recordedRoot}. Use the recorded exact selector:\n" ++
-    wrapperSessionCommand (System.FilePath.mk recordedRoot) sessionDir .status
+    (wrapperSessionCommand (System.FilePath.mk recordedRoot) sessionDir .status).display
 
 private def registryRecoveryMessage
     (root : System.FilePath)
     (detail : String) : String :=
   s!"Beam cannot safely use or replace the daemon registry for {root}: {detail}. " ++
     "The session remains fenced; preserve its descriptor and use explicit recovery with the same " ++
-    "--root and --session-dir selection after stopping the matching owner or daemon"
+    "--root and --session-dir selection after independently stopping the matching owner, daemon, " ++
+    "and all other producers"
 
 private def generationRecoveryMessage
     (root : System.FilePath)
@@ -812,21 +760,36 @@ private def generationRecoveryMessage
     (entry : SessionDescriptor)
     (reason : RegistryUnsafeReason) : String :=
   let message := registryRecoveryMessage root reason.message
-  let recovery := wrapperSessionCommand root sessionDir
+  let recovery := installationSessionCommand (System.FilePath.mk entry.installationRoot) root sessionDir
     (.recoverGeneration entry.daemonId)
   message ++ s!"; when recovery is safe, run:\n{recovery}"
 
+private def registryReadRecoveryPrecondition : String :=
+  "Independently establish that the original owner, daemon, and all other producers have stopped."
+
 private def registryReadRecoveryMessage
-    (root : System.FilePath)
-    (sessionDir : System.FilePath)
+    (root registry : System.FilePath)
     (problem : RegistryProblem) : String :=
-  registryRecoveryMessage root problem.detail ++
-    "; opaque state can be quarantined explicitly with:\n" ++
-    wrapperSessionCommand root sessionDir .recoverForce
+  s!"Beam cannot use session descriptor {registry} " ++
+    s!"for {root}: {problem.detail}. " ++
+    "Preserve it; its installation ownership is unknown. " ++
+    registryReadRecoveryPrecondition ++
+    " Only then archive this exact descriptor to a distinct, unused path; otherwise leave it in place."
+
+private def registryReadRecoveryFailure
+    (root sessionDir registry : System.FilePath)
+    (problem : RegistryProblem)
+    (diagnostics? : Option String := none) : CliFailure :=
+  { CliFailure.setup (registryReadRecoveryMessage root registry problem) with
+    failure.error.data? := some <| Json.mkObj <|
+      [("root", toJson root.toString), ("sessionDir", toJson sessionDir.toString),
+        ("descriptorPath", toJson registry.toString),
+        ("detail", toJson problem.detail), ("recoveryPrecondition", toJson registryReadRecoveryPrecondition)] ++
+      diagnostics?.toList.map (fun diagnostics => ("diagnostics", toJson diagnostics)) }
 
 def RegistryBlocker.message
     (root sessionDir : System.FilePath) : RegistryBlocker → String
-  | .invalid problem => registryReadRecoveryMessage root sessionDir problem
+  | .invalid problem => registryReadRecoveryMessage root (registryPathIn sessionDir) problem
   | .unusable entry reason => generationRecoveryMessage root sessionDir entry reason
 
 def RegistryBlocker.statusDetail : RegistryBlocker → String
@@ -836,6 +799,78 @@ def RegistryBlocker.statusDetail : RegistryBlocker → String
 def RegistryBlocker.generation? : RegistryBlocker → Option String
   | .unusable entry _ => some entry.daemonId
   | .invalid _ => none
+
+/-- Failure to validate an endpoint is not authority to replace its generation. -/
+def unresponsiveSessionFailure (root sessionDir : System.FilePath)
+    (entry : SessionDescriptor) (failure : BrokerClientFailure)
+    (diagnostics? : Option String := none) : CliFailure :=
+  let message := s!"Beam session {entry.daemonId} for {root} did not validate as the expected generation; " ++
+    "its descriptor was preserved. Resume or inspect the original owner and daemon before retrying."
+  let data := [("generation", toJson entry.daemonId), ("detail", toJson failure.detail),
+    ("root", toJson root.toString), ("sessionDir", toJson sessionDir.toString)] ++
+    diagnostics?.toList.map (fun diagnostics => ("diagnostics", toJson diagnostics))
+  { CliFailure.make "sessionUnresponsive" message with
+    failure.error.data? := some <| Json.mkObj data }
+
+/-- Recovery guidance is conditional: a failed probe does not establish owner death. -/
+def RegistryBlocker.cliFailure (root sessionDir : System.FilePath)
+    (blocker : RegistryBlocker) (diagnostics? : Option String := none) : CliFailure :=
+  match blocker with
+  | .invalid problem =>
+      let invalid := registryReadRecoveryFailure root sessionDir (registryPathIn sessionDir) problem diagnostics?
+      { invalid with failure.error.code := "sessionRecoveryRequired" }
+  | .unusable entry .shutdownUnconfirmed =>
+      (CliFailure.make "sessionShutdownUnconfirmed" <|
+        s!"Beam session {entry.daemonId}: shutdown was requested, but its completion is unconfirmed. " ++
+          "Wait for the original owner to finish cleanup, then check status; start serve after status is absent. " ++
+          "If cleanup cannot finish, independently stop every original producer before explicit recovery. " ++
+          installationCommandFallback).withRemedy
+        (installationSessionCommand (System.FilePath.mk entry.installationRoot) root sessionDir .status)
+        ([("root", toJson root.toString), ("sessionDir", toJson sessionDir.toString),
+          ("generation", toJson entry.daemonId), ("installationRoot", toJson entry.installationRoot),
+          ("recoveryCommand", toJson (installationSessionCommand (System.FilePath.mk entry.installationRoot)
+            root sessionDir (.recoverGeneration entry.daemonId))),
+          ("recoveryPrecondition", toJson ("For manual recovery, independently verify that the original owner, " ++
+            "daemon, and all other producers have stopped; an unconfirmed shutdown does not establish this."))] ++
+          diagnostics?.toList.map (fun diagnostics => ("diagnostics", toJson diagnostics)))
+  | .unusable entry reason => Id.run do
+      if let .endpointProbeFailed failure := reason then
+        if probeFailureDisposition failure == .unresponsive then
+          return unresponsiveSessionFailure root sessionDir entry failure diagnostics?
+      let precondition := "Independently verify that the matching owner, daemon, and all other producers have stopped " ++
+        "before recovery; an unavailable endpoint does not establish this."
+      let detail := reason.message
+      let summary := match reason with
+        | .endpointProbeFailed _ => "the recorded endpoint could not confirm this generation"
+        | _ => detail
+      let failure := CliFailure.make "sessionRecoveryRequired"
+        s!"Beam session for {root} requires recovery: {summary}. {precondition} {installationCommandFallback}"
+      let data := [("detail", toJson detail), ("recoveryPrecondition", toJson precondition)] ++
+        diagnostics?.toList.map (fun diagnostics => ("diagnostics", toJson diagnostics))
+      return failure.withRemedy
+        (installationSessionCommand (System.FilePath.mk entry.installationRoot) root sessionDir (.recoverGeneration entry.daemonId))
+        (("generation", toJson entry.daemonId) :: data)
+
+def selectorMismatchFailure (root sessionDir : System.FilePath)
+    (entry : SessionDescriptor) : CliFailure :=
+  (CliFailure.setup (sessionSelectorMismatchMessage root sessionDir entry)).withRemedy
+    (wrapperSessionCommand (System.FilePath.mk entry.workspace.root) sessionDir .status)
+
+private def configMismatchFailure (root sessionDir : System.FilePath)
+    (entry : SessionDescriptor) (expected : String) : CliFailure :=
+  let precondition :=
+    s!"Use the original Beam installation at {entry.installationRoot} to stop its foreground owner. " ++
+      "Wait until that owner, its daemon, and all other producers have stopped before starting " ++
+      "serve with the desired configuration."
+  let message :=
+    s!"The recorded Beam session for {root} uses configuration {entry.configHash}, " ++
+      s!"but this command requires {expected}; its descriptor was preserved. {precondition} {installationCommandFallback}"
+  (CliFailure.setup message).withRemedy
+    (installationSessionCommand (System.FilePath.mk entry.installationRoot) root sessionDir .stop)
+    [("root", toJson root.toString), ("sessionDir", toJson sessionDir.toString),
+      ("generation", toJson entry.daemonId), ("installationRoot", toJson entry.installationRoot),
+      ("recordedConfigHash", toJson entry.configHash), ("requestedConfigHash", toJson expected),
+      ("recoveryPrecondition", toJson precondition)]
 
 private inductive RegistryDrainTransition where
   | committed
@@ -858,7 +893,6 @@ private def markRegistryDraining
 
 private inductive ShutdownPlan where
   | none
-  | alreadyStopping
   | committed (entry : SessionDescriptor)
 
 /-- Delivery of the authenticated shutdown request after the draining fence was committed. -/
@@ -867,40 +901,46 @@ inductive ProjectDaemonStopDelivery where
   | rejected (failure : ResponseFailure)
   | failed (failure : BrokerClientFailure)
 
-/-- Authoritative state committed by an explicit wrapper-session stop operation. -/
+/-- An explicit shutdown request result; acknowledgement does not establish cleanup completion. -/
 inductive ProjectDaemonStopResult where
   | absent
-  | alreadyStopping
   | stopping (delivery : ProjectDaemonStopDelivery)
 
 /-- Fence and request shutdown of the exact wrapper-owned generation without PID signalling. -/
 def shutdownRegisteredProjectDaemon
+    (admitControl : WrapperSessionCommand → System.FilePath → System.FilePath → SessionDescriptor → CliM Unit)
     (root : System.FilePath)
     (explicitControlDir? : Option System.FilePath := none) :
-    IO ProjectDaemonStopResult := do
+    CliM ProjectDaemonStopResult := do
   let selected ← projectControl root explicitControlDir?
   if ← sessionDescriptorAbsent selected then
     return .absent
-  let plan : ShutdownPlan ← withProjectControl root
-      (explicitControlDir? := explicitControlDir?) fun control => do
-    match ← observeProjectRegistryAt root control.registry with
+  let plan : ShutdownPlan ← ExceptT.mk <| withProjectControl root
+      (explicitControlDir? := explicitControlDir?) fun control => (do
+    let selection ← selectProjectRegistryAt root control.registry
+    match selection with
+    | .selected entry | .draining entry => admitControl .stop root control.dir entry
+    | _ => pure ()
+    match ← observeRegistrySelection root selection with
     | .absent => pure ShutdownPlan.none
     | .live entry =>
         match ← markRegistryDraining control entry with
         | .committed => pure <| ShutdownPlan.committed entry
-        | .alreadyDraining => pure ShutdownPlan.alreadyStopping
+        | .alreadyDraining =>
+            throw <| (RegistryBlocker.unusable entry .shutdownUnconfirmed).cliFailure root control.dir
         | .changedUnderfoot =>
-            throw <| IO.userError <|
+            throw <| CliFailure.setup <|
               "Beam session descriptor changed while committing its draining fence; " ++
                 "the shutdown request was not sent"
-    | .draining _ => pure ShutdownPlan.alreadyStopping
     | .selectorMismatch entry =>
-        throw <| IO.userError <| sessionSelectorMismatchMessage root control.dir entry
+        throw <| selectorMismatchFailure root control.dir entry
     | .recoveryRequired blocker =>
-        throw <| IO.userError <| blocker.message root control.dir
+        throw <| blocker.cliFailure root control.dir
+    | .unresponsive entry failure =>
+        throw <| unresponsiveSessionFailure root control.dir entry failure
+    : CliM ShutdownPlan).run
   match plan with
   | .none => pure .absent
-  | .alreadyStopping => pure .alreadyStopping
   | .committed entry =>
       let delivery ←
         match ← requestDaemonShutdown (registryEndpoint entry) entry.identity entry.capability with
@@ -912,9 +952,13 @@ def shutdownRegisteredProjectDaemon
 inductive RecoveryResult where
   | absent
   | recoveredGeneration (generation : String) (quarantinedPath : System.FilePath)
-  | recoveredOpaque (quarantinedPath : System.FilePath)
 
-private def quarantineRegistry (control : ProjectControl) : IO System.FilePath := do
+private def quarantineRegistry (control : ProjectControl)
+    (entry : SessionDescriptor) : CliM System.FilePath := do
+  let changed := CliFailure.setup
+    "Beam session descriptor changed while recovery checked its endpoint; the descriptor was preserved"
+  let .current current ← readRegistryAt control.registry | throw changed
+  unless current == entry do throw changed
   let nonce ← IO.monoNanosNow
   let quarantine := control.dir / s!"beam-daemon.recovered-{nonce}.json"
   IO.FS.rename control.registry quarantine
@@ -928,59 +972,53 @@ private def registeredGenerationStatus
 
 /--
 Explicitly quarantine one unusable session descriptor without treating persisted PIDs as signal
-capabilities. Current descriptors require their exact generation; opaque descriptors require force.
+capabilities. Only typed descriptors with admitted installation ownership can be recovered.
 -/
 def recoverProjectDaemon
+    (admitControl : WrapperSessionCommand → System.FilePath → System.FilePath → SessionDescriptor → CliM Unit)
     (root : System.FilePath)
-    (generation? : Option String)
-    (forceOpaque : Bool)
-    (explicitControlDir? : Option System.FilePath := none) : IO RecoveryResult := do
+    (generation : String)
+    (explicitControlDir? : Option System.FilePath := none) : CliM RecoveryResult := do
   let selected ← projectControl root explicitControlDir?
   if ← sessionDescriptorAbsent selected then
     return .absent
-  withProjectControl root (explicitControlDir? := explicitControlDir?) fun control => do
+  ExceptT.mk <| withProjectControl root (explicitControlDir? := explicitControlDir?) fun control => (do
     match ← readRegistryAt control.registry with
     | .absent =>
         pure .absent
     | .current entry =>
-        let some generation := generation?
-          | throw <| IO.userError
-              s!"recovery of current session {entry.daemonId} requires --generation {entry.daemonId}"
         unless generation == entry.daemonId do
-          throw <| IO.userError <|
-            s!"recovery generation '{generation}' does not match recorded generation '{entry.daemonId}'"
+          throw <| CliFailure.argument "generation" generation
+            (fun preview => s!"recovery generation '{preview}' does not match recorded generation '{entry.daemonId}'")
+            (data := [("generation", toJson entry.daemonId)])
+        admitControl (.recoverGeneration generation) root control.dir entry
         unless ← entry.matchesRoot root do
-          throw <| IO.userError <|
+          throw <| CliFailure.setup <|
             s!"selected root {root} is not the workspace in session {entry.daemonId}; " ++
             s!"recorded workspace root: {entry.workspace.root}"
         match ← registeredGenerationStatus root entry with
         | .exact =>
-            throw <| IO.userError <|
-              s!"Beam session {entry.daemonId} still responds; stop its foreground owner or use authenticated shutdown"
+            throw <| CliFailure.setup <|
+              s!"Beam session {entry.daemonId} still responds. Let its original owner finish cleanup, " ++
+                "or use its supervisor to stop the original generation. Independently verify that " ++
+                "the owner, daemon, and all other producers have stopped before manual recovery"
         | .wrongRoot daemonRoot =>
-            throw <| IO.userError <|
+            throw <| CliFailure.setup <|
               s!"Beam session {entry.daemonId} has an authenticated endpoint that serves another root " ++
               s!"({daemonRoot}); recovery preserved the descriptor"
         | .wrongGeneration daemonRoot =>
-            throw <| IO.userError <|
+            throw <| CliFailure.setup <|
               s!"Beam session {entry.daemonId} has an authenticated endpoint that serves another " ++
               s!"generation for {daemonRoot}; recovery preserved the descriptor"
-        | .probeFailed _ =>
-            let quarantine ← quarantineRegistry control
+        | .probeFailed failure =>
+            if probeFailureDisposition failure == .unresponsive then
+              throw <| unresponsiveSessionFailure root control.dir entry failure
+            -- This is still explicit operator recovery, not a proof that producers have stopped.
+            let quarantine ← quarantineRegistry control entry
             pure <| .recoveredGeneration entry.daemonId quarantine
-    | .invalid (.unsafeLeaf detail) =>
-        throw <| IO.userError detail
-    | .invalid _ =>
-        unless forceOpaque do
-          throw <| IO.userError
-            "opaque legacy, unsupported, or malformed session state requires recover --force"
-        let quarantine ← quarantineRegistry control
-        pure <| .recoveredOpaque quarantine
-
-private abbrev detachedDaemonStdio : IO.Process.StdioConfig where
-  stdin := .null
-  stdout := .piped
-  stderr := .piped
+    | .invalid problem =>
+        throw <| registryReadRecoveryFailure root control.dir control.registry problem
+    : CliM RecoveryResult).run
 
 private structure OwnedProjectDaemon where
   client : ProjectDaemonClient
@@ -990,18 +1028,11 @@ private structure OwnedProjectDaemon where
 structure ProjectDaemonOwner where
   client : ProjectDaemonClient
   private entry : SessionDescriptor
-  private child : IO.Process.Child daemonStdio
-  private exitCodeRef : IO.Ref (Option UInt32)
+  private child : Beam.OwnedProcess.Child
   private stderrCapture : Beam.StderrCapture
 
-def ProjectDaemonOwner.exitCode? (owner : ProjectDaemonOwner) : IO (Option UInt32) := do
-  match ← owner.exitCodeRef.get with
-  | some exitCode => pure (some exitCode)
-  | none =>
-      let exitCode? ← owner.child.tryWait
-      if let some exitCode := exitCode? then
-        owner.exitCodeRef.set (some exitCode)
-      pure exitCode?
+def ProjectDaemonOwner.exitCode? (owner : ProjectDaemonOwner) : IO (Option UInt32) :=
+  owner.child.exitCode?
 
 def ProjectDaemonOwner.generation (owner : ProjectDaemonOwner) : String :=
   owner.entry.daemonId
@@ -1017,34 +1048,14 @@ def ProjectDaemonOwner.registered (owner : ProjectDaemonOwner) : IO Bool := do
       pure (sameRegistryGeneration current owner.entry && current.lifecycle == .live)
   | .absent | .invalid _ => pure false
 
-private def missingOwnerCommand : Option Backend → WrapperSessionCommand
-  | some .rocq => .serve .rocq
-  | some .lean | none => .serve .lean
-
 private def missingOwnerMessage
-    (root sessionDir : System.FilePath)
-    (backend? : Option Backend) : String :=
-  let command := wrapperSessionCommand root sessionDir (missingOwnerCommand backend?)
+    (root sessionDir : System.FilePath) : String :=
+  let command := wrapperSessionCommand root sessionDir .serve
   s!"no live Beam session owner is registered for {root}; " ++
     s!"start this foreground owner and keep it running while using wrapper commands:\n{command}"
 
-private def startOwnedProjectDaemon
-    (control : ProjectControl)
-    (desired : DesiredConfig)
-    (backend : Backend) : IO OwnedProjectDaemon := do
-  match ← observeProjectRegistryAt desired.root control.registry with
-  | .absent => pure ()
-  | .live entry =>
-      if entry.configHash == desired.configHash then
-        throw <| IO.userError (activeOwnerMessage desired.root)
-      else
-        throw <| IO.userError
-          (configMismatchMessage desired.root control.dir entry desired.configHash backend)
-  | .draining entry => throw <| IO.userError (drainingOwnerMessage desired.root entry)
-  | .selectorMismatch entry =>
-      throw <| IO.userError <| sessionSelectorMismatchMessage desired.root control.dir entry
-  | .recoveryRequired blocker =>
-      throw <| IO.userError <| blocker.message desired.root control.dir
+private def publishOwnedProjectDaemon
+    (control : ProjectControl) (desired : DesiredConfig) : IO OwnedProjectDaemon := do
   let (entry, started) ← startDaemonEntry desired control.dir
   try
     writeRegistry control entry
@@ -1057,20 +1068,21 @@ private def startOwnedProjectDaemon
     started
   }
 
-private def closeDaemonOwnerPipe
-    (child : IO.Process.Child daemonStdio) :
-    IO (IO.Process.Child detachedDaemonStdio) := do
-  let (_ownerPipe, child) ← child.takeStdin
-  pure child
-
-private def waitForOwnedDaemonExit
-    {cfg : IO.Process.StdioConfig}
-    (child : IO.Process.Child cfg)
-    (exitCodeRef : IO.Ref (Option UInt32))
-    (tries : Nat) : IO Unit := do
-  if (← exitCodeRef.get).isNone then
-    if let some exitCode ← waitForDaemonChildExit child tries then
-      exitCodeRef.set (some exitCode)
+private def startOwnedProjectDaemon
+    (control : ProjectControl)
+    (desired : DesiredConfig) : CliM OwnedProjectDaemon := do
+  -- Any existing descriptor fences startup; endpoint responsiveness cannot change that decision.
+  match ← selectProjectRegistryAt desired.root control.registry with
+  | .absent => pure ()
+  | .selected entry =>
+      throw <| existingSessionFailure desired.root control.dir entry desired.configHash
+  | .draining entry =>
+      throw <| (RegistryBlocker.unusable entry .shutdownUnconfirmed).cliFailure desired.root control.dir
+  | .selectorMismatch entry =>
+      throw <| selectorMismatchFailure desired.root control.dir entry
+  | .invalid problem =>
+      throw <| (RegistryBlocker.invalid problem).cliFailure desired.root control.dir
+  publishOwnedProjectDaemon control desired
 
 private def removeOwnedRegistry
     (root controlDir : System.FilePath)
@@ -1087,59 +1099,15 @@ private def attemptCleanup (act : IO Unit) : IO Unit := do
   catch _ =>
     pure ()
 
-private inductive OwnedDaemonProcessOutcome where
-  | exitedCleanly
-  | forcedReaped
-  | exitedAbnormally (exitCode : UInt32)
-  | unreaped
-
-private structure OwnedDaemonFinish where
-  process : OwnedDaemonProcessOutcome
-  stderr : Beam.StderrCaptureOutcome
-
-private def classifyOwnedDaemonExit (exitCode : UInt32) : OwnedDaemonProcessOutcome :=
-  if exitCode == 0 then .exitedCleanly else .exitedAbnormally exitCode
-
-private def OwnedDaemonProcessOutcome.leaderReaped : OwnedDaemonProcessOutcome → Bool
-  | .unreaped => false
-  | .exitedCleanly | .forcedReaped | .exitedAbnormally _ => true
-
-private def forceOwnedDaemonChild
-    {cfg : IO.Process.StdioConfig}
-    (child : IO.Process.Child cfg)
-    (exitCodeRef : IO.Ref (Option UInt32)) : IO OwnedDaemonProcessOutcome := do
-  let killSent ←
-    try
-      child.kill
-      pure true
-    catch _ =>
-      pure false
-  attemptCleanup <| waitForOwnedDaemonExit child exitCodeRef 20
-  match ← exitCodeRef.get with
-  | some exitCode =>
-      if killSent then pure .forcedReaped else pure <| classifyOwnedDaemonExit exitCode
-  | none => pure .unreaped
-
-private def finishOwnedDaemonChild
-    (owned : OwnedProjectDaemon)
-    (exitCodeRef : IO.Ref (Option UInt32)) : IO OwnedDaemonFinish := do
-  let process ←
-    if let some exitCode ← exitCodeRef.get then
-      pure <| classifyOwnedDaemonExit exitCode
-    else
-      try
-        let child ← closeDaemonOwnerPipe owned.started.child
-        attemptCleanup <| waitForOwnedDaemonExit child exitCodeRef 100
-        match ← exitCodeRef.get with
-        | some exitCode => pure <| classifyOwnedDaemonExit exitCode
-        | none =>
-            -- `startDaemon` uses `setsid`; Lean's retained child handle therefore kills the complete
-            -- daemon process group rather than only the broker PID.
-            forceOwnedDaemonChild child exitCodeRef
-      catch _ =>
-        forceOwnedDaemonChild owned.started.child exitCodeRef
-  let stderr ← finishDaemonLogDrain owned.started.stderrCapture process.leaderReaped
-  pure { process, stderr }
+/-- Release requires complete cleanup. Matching force evidence cannot identify the signal sender. -/
+def Internal.drainSettled (process : Beam.OwnedProcess.Completion)
+    (stderr : Beam.StderrCaptureOutcome) : Bool :=
+  match process.force, process.collection, stderr with
+  | .ok _, .ok (some (.exited 0)), .drained => true
+  | .ok forced, .ok (some (.windows code)), .drained =>
+      code == 0 || (forced && code == Beam.OwnedProcess.windowsForceCode)
+  | .ok true, .ok (some (.signaled 9)), .drained => true
+  | _, _, _ => false
 
 private def markOwnedRegistryDraining
     (root controlDir : System.FilePath)
@@ -1150,125 +1118,87 @@ private def markOwnedRegistryDraining
   catch _ =>
     pure ()
 
-private def restoreOwnedRegistryRecoveryFence
-    (root controlDir : System.FilePath)
-    (entry : SessionDescriptor) : IO Unit := do
-  try
-    withExistingProjectControl root (explicitControlDir? := some controlDir) fun control => do
-      match ← readRegistryAt control.registry with
-      | .current current =>
-          if sameRegistryGeneration current entry && current.lifecycle == .draining then
-            -- A current `live` descriptor whose endpoint no longer responds projects to the public
-            -- `recoveryRequired` state. Restore that conservative fence after a failed drain.
-            writeExistingRegistry control { current with lifecycle := .live }
-      | .absent | .invalid _ => pure ()
-  catch _ =>
-    pure ()
-
-private def finishOwnedProjectDaemon
-    (root : System.FilePath)
-    (controlDir : System.FilePath)
-    (owned : OwnedProjectDaemon)
-    (exitCodeRef : IO.Ref (Option UInt32)) : IO Unit := do
-  let exitedBeforeOwnerCleanup ←
-    match ← exitCodeRef.get with
-    | some _ => pure true
-    | none =>
-        match ← owned.started.child.tryWait with
-        | some exitCode =>
-            exitCodeRef.set (some exitCode)
-            pure true
-        | none => pure false
-  let registryWasDraining ←
-    match ← readRegistryAt (controlDir / "beam-daemon.json") with
-    | .current current =>
-        pure (sameRegistryGeneration current owned.entry && current.lifecycle == .draining)
-    | .absent | .invalid _ => pure false
-  if exitedBeforeOwnerCleanup && !registryWasDraining then
-    -- An unexpected daemon exit is not evidence that its complete process tree disappeared. Keep
-    -- the exact live generation fenced so observation projects it to recovery-required state.
-    let outcome ← finishDaemonLogDrain owned.started.stderrCapture true
-    match outcome with
-    | .drained => pure ()
-    | .sourceFailed err =>
-        IO.eprintln s!"Beam daemon stderr source failed after abnormal exit: {err}"
-    | .pipeStillOpen =>
-        IO.eprintln "Beam daemon stderr remained open after its leader exited"
-  else
-    markOwnedRegistryDraining root controlDir owned.entry
-    let finish ← finishOwnedDaemonChild owned exitCodeRef
-    match finish.stderr with
-    | .sourceFailed err =>
-        IO.eprintln s!"Beam daemon stderr source failed during cleanup: {err}"
-        restoreOwnedRegistryRecoveryFence root controlDir owned.entry
-    | .pipeStillOpen =>
-        let tail := (← owned.started.stderrCapture.snapshot).trimAscii.toString
-        unless tail.isEmpty do
-          IO.eprintln s!"Beam daemon could not be fully reaped; stderr tail:\n{tail}"
-        pure ()
-    | .drained =>
-        match finish.process with
-        | .exitedCleanly | .forcedReaped =>
-            removeOwnedRegistry root controlDir owned.entry
-        | .exitedAbnormally _ =>
-            restoreOwnedRegistryRecoveryFence root controlDir owned.entry
-        | .unreaped =>
-            -- This combination is unreachable through `finishDaemonLogDrain`, but keeping the
-            -- conservative policy explicit makes both product components independently total.
-            pure ()
+/-- Settle the owned child even when observation or the graceful shutdown wait fails.
+Only an expected drain may release its exact registry generation. -/
+def Internal.finishDaemonGeneration (root controlDir : System.FilePath) (entry : SessionDescriptor)
+    (child : Beam.OwnedProcess.Child) (capture : Beam.StderrCapture) (awaitGrace : IO Unit) :
+    IO Unit := do
+  -- An observed exit stays observable through the original process handle. Sample it before
+  -- closing stdin so unexpected exit of a live generation stays fenced, including exit zero.
+  let expected ← (do
+    if (← child.exitCode?).isNone then return true
+    match ← readRegistryAt (registryPathIn controlDir) with
+    | .current current => return sameRegistryGeneration current entry && current.lifecycle == .draining
+    | _ => return false : IO Bool).toBaseIO
+  if expected.toOption == some true then markOwnedRegistryDraining root controlDir entry
+  child.stdin.close
+  let grace ← awaitGrace.toBaseIO
+  let process ← child.settle (some 20)
+  let stderr ← finishDaemonLogDrain capture (process.collection.toOption.join.isSome)
+  for result in [expected.map fun _ => (), grace, (← process.requireExit.toBaseIO).map fun _ => ()] do
+    if let .error err := result then
+      attemptCleanup <| IO.eprintln s!"beam: daemon process cleanup failed: {err}"
+  match stderr with
+  | .sourceFailed err => IO.eprintln s!"Beam daemon stderr source failed during cleanup: {err}"
+  | .pipeStillOpen =>
+      let tail := (← capture.snapshot).trimAscii.toString
+      IO.eprintln s!"Beam daemon stderr drain did not complete\n{tail}"
+  | .drained =>
+      if expected.toOption == some true && grace.isOk && drainSettled process stderr then
+        removeOwnedRegistry root controlDir entry
 
 def withProjectDaemonOwner
-    (home root : System.FilePath)
-    (backend : Backend)
+    (resolve : System.FilePath → CliM DesiredConfig)
+    (root : System.FilePath)
     (explicitControlDir? : Option System.FilePath := none)
-    (act : ProjectDaemonOwner → IO α) : IO α := do
+    (act : ProjectDaemonOwner → CliM α) : CliM α := do
   let controlDir ← controlDirFor root explicitControlDir?
-  -- Establish or validate the control boundary before bundle resolution can create project-local
-  -- `.beam` state for a previously unseen toolchain.
-  preparePrivateControlDir controlDir
-  let desired ← desiredConfig home root backend
-  -- Allocate all fallible owner bookkeeping before the child and registry generation exist.
-  let exitCodeRef ← IO.mkRef (none : Option UInt32)
-  let owned ← withProjectControl root (explicitControlDir? := some controlDir) fun control =>
-    startOwnedProjectDaemon control desired backend
+  -- Reject unsafe existing state before runtime selection, without creating session state for
+  -- a rejected target. Acquisition below creates or revalidates the private directory.
+  validateControlDirForObservation controlDir
+  let desired ← resolve root
+  let acquire : IO (Except CliFailure OwnedProjectDaemon) :=
+    withProjectControl root (explicitControlDir? := some controlDir) fun control =>
+      (startOwnedProjectDaemon control desired).run
+  let owned ← ExceptT.mk acquire
   try
     act {
       client := owned.client
       entry := owned.entry
       child := owned.started.child
-      exitCodeRef := exitCodeRef
       stderrCapture := owned.started.stderrCapture
     }
   finally
-    finishOwnedProjectDaemon root controlDir owned exitCodeRef
+    Internal.finishDaemonGeneration root controlDir owned.entry owned.started.child
+        owned.started.stderrCapture do
+      if (← waitForDaemonChildExit owned.started.child 100).isNone then
+        attemptCleanup <| IO.eprintln "beam: forcing daemon termination during owner cleanup"
 
 private def lookupProjectDaemon
+    (requirement : System.FilePath → CliM String)
     (root : System.FilePath)
-    (backend? : Option Backend := none)
-    (explicitControlDir? : Option System.FilePath := none) : IO ProjectDaemonClient := do
+    (explicitControlDir? : Option System.FilePath := none) : CliM ProjectDaemonClient := do
   let control ← projectControl root explicitControlDir?
   match ← selectProjectControl root control with
   | .selected entry =>
-      IO.ofExcept <| validateWorkspaceBackend root entry backend?
+      let expected ← requirement root
+      unless entry.configHash == expected do
+        throw <| configMismatchFailure root control.dir entry expected
       pure <| .ofSessionDescriptor entry control.dir
   | .absent =>
-      throw <| IO.userError (missingOwnerMessage root control.dir backend?)
-  | .draining entry => throw <| IO.userError (drainingOwnerMessage root entry)
+      throw <| (CliFailure.make "noLiveSession" (missingOwnerMessage root control.dir) 3).withRemedy
+        (wrapperSessionCommand root control.dir .serve)
+  | .draining entry =>
+      throw <| (RegistryBlocker.unusable entry .shutdownUnconfirmed).cliFailure root control.dir
   | .selectorMismatch entry =>
-      throw <| IO.userError <| sessionSelectorMismatchMessage root control.dir entry
+      throw <| selectorMismatchFailure root control.dir entry
   | .invalid problem =>
-      throw <| IO.userError <| (RegistryBlocker.invalid problem).message root control.dir
+      throw <| (RegistryBlocker.invalid problem).cliFailure root control.dir
 
 def withProjectDaemon
+    (requirement : System.FilePath → CliM String)
     (root : System.FilePath)
-    (backend : Backend)
-    (act : ProjectDaemonClient → IO α)
-    (explicitControlDir? : Option System.FilePath := none) : IO α := do
-  act (← lookupProjectDaemon root (some backend) explicitControlDir?)
-
-def withExistingProjectDaemon
-    (root : System.FilePath)
-    (act : ProjectDaemonClient → IO α)
-    (explicitControlDir? : Option System.FilePath := none) : IO α := do
-  act (← lookupProjectDaemon root (explicitControlDir? := explicitControlDir?))
+    (act : ProjectDaemonClient → CliM α)
+    (explicitControlDir? : Option System.FilePath := none) : CliM α := do
+  act (← lookupProjectDaemon requirement root explicitControlDir?)
 end Beam.Cli

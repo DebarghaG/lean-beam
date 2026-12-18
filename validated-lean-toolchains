@@ -1,8 +1,6 @@
-# Validated Lean toolchains that beam is willing to serve.
-leanprover/lean4:v4.34.0-rc1
-leanprover/lean4:v4.33.0
-leanprover/lean4:v4.32.0
-leanprover/lean4:v4.31.0
-leanprover/lean4:v4.30.0
-leanprover/lean4:v4.29.0
-leanprover/lean4:v4.28.0
+# CI-validated Lean toolchains: latest stable points, plus the pinned RC before its stable release.
+leanprover/lean4:v4.38.0-rc1
+leanprover/lean4:v4.37.0
+leanprover/lean4:v4.36.0
+leanprover/lean4:v4.35.0
+leanprover/lean4:v4.34.1

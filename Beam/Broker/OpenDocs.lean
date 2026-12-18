@@ -38,7 +38,7 @@ instance : ToJson DiskStatus where
 def docDiskStatus (path : System.FilePath) (docState : DocState) : IO DiskStatus := do
   try
     let text ← IO.FS.readFile path
-    pure <| if hash text == docState.textHash then .matchesTracked else .differsFromTracked
+    pure <| if hash text == docState.rawSourceHash then .matchesTracked else .differsFromTracked
   catch e => do
     let pathStillExists ← path.pathExists
     if pathStillExists then
@@ -59,9 +59,9 @@ def docJson
   let checkpointed :=
     status == .matchesTracked && docState.checkpointedVersion? == some docState.version
   let fileProgressFields :=
-    match docState.fileProgress? with
-    | some fileProgress => [("fileProgress", toJson fileProgress)]
-    | none => []
+    match docState.workerError?, docState.fileProgress? with
+    | none, some fileProgress => [("fileProgress", toJson fileProgress)]
+    | _, _ => []
   pure <| Json.mkObj <|
     [
       ("uri", toJson uri),
@@ -73,7 +73,8 @@ def docJson
     | some relPath, _ => [("path", toJson relPath)]
     | none, some path => [("path", toJson path.toString)]
     | none, none => []) ++
-    fileProgressFields
+    fileProgressFields ++
+    docState.workerError?.toList.map (fun error => ("workerError", toJson error))
 
 def sessionJson (session? : Option SessionView) : IO Json := do
   match session? with
@@ -92,14 +93,10 @@ def sessionJson (session? : Option SessionView) : IO Json := do
 
 def payload
     (root : System.FilePath)
-    (leanSession? : Option SessionView)
-    (rocqSession? : Option SessionView) : IO Json := do
+    (leanSession? : Option SessionView) : IO Json := do
   pure <| Json.mkObj [
     ("root", toJson root.toString),
-    ("sessions", Json.mkObj [
-      ("lean", ← sessionJson leanSession?),
-      ("rocq", ← sessionJson rocqSession?)
-    ])
+    ("session", ← sessionJson leanSession?)
   ]
 
 end OpenDocs

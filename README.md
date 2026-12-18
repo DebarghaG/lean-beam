@@ -1,10 +1,29 @@
 # Lean Beam
 
-Lean Beam is a preview project for efficient interaction with Lean from AI agents and other tools.
-It combines new [Lean LSP extensions](docs/STATUS.md#core-lean-surface) with a thin local broker.
-The extensions provide Lean-specific capabilities, and the broker exposes them through a
-[`lean-beam` CLI](docs/SETUP.md#use-beam-from-a-lean-project) and an
-[MCP server](docs/SETUP.md#mcp-setup) for agent- and tool-facing workflows.
+Lean Beam gives AI agents and other tools an efficient way to work with Lean projects. It exposes
+Lean language-server extensions through a [`lean-beam` CLI](docs/SETUP.md#use-beam-from-a-lean-project)
+and an [MCP server](docs/SETUP.md#mcp-setup), keeping Lean's module context available across requests.
+
+Beam supports:
+
+- **Speculative execution:** try commands and tactics in a file's context without changing its
+  source, using [`runAt`](docs/STATUS.md#core-lean-surface). Independent attempts can run concurrently.
+- **Multi-file work:** [checkpoint edited dependencies and refresh their importers](docs/SETUP.md#work-across-files)
+  so later files can use their changes.
+- **Saving from the running Lean context:** [`save`](docs/SYNC_AND_DIAGNOSTICS.md#command-model)
+  writes a module checkpoint from the state already checked by the Lean server, without batch
+  re-elaboration.
+- **Diagnostics and pending work:** [`sync`](docs/SYNC_AND_DIAGNOSTICS.md#command-model) waits for
+  current diagnostics and readiness; [`todo`](docs/STATUS.md#core-lean-surface) finds sorries, holes,
+  diagnostics, code actions, and incomplete proofs.
+- **Inspection and navigation:** proof goals, hover and signature help, definitions, references,
+  and document/workspace symbols.
+
+We have found Beam useful for proof repair, proof search experiments, proof translation and porting,
+autoformalization experiments, and regular AI-assisted Lean editing.
+
+Beam is implemented in Lean. CLI and MCP share broker code and typed operations, while each owns
+its transport and runtime lifetime:
 
 ```mermaid
 flowchart TB
@@ -43,137 +62,111 @@ flowchart TB
   mcpRuntime -- Beam requests --> backends
 ```
 
-Beam keeps the agent-facing surface small. The CLI and MCP paths share typed operations and broker
-runtime code, but each owns its transport and runtime lifetime. Those runtime instances own request
-routing plus one or more Lean LSP sessions with the Beam plugin loaded.
+CLI clients use the project daemon owned by a foreground `lean-beam serve` process. An MCP client
+launches `lean-beam-mcp`, which manages its workspace sessions directly; it does not attach to the
+CLI daemon.
 
-Beam lets a client try Lean commands or tactics at specific positions in saved files without
-changing those files. The central Beam extension is speculative execution through
-[`runAt`](docs/STATUS.md#core-lean-surface), exposed by the CLI as
-[`lean-beam run-at`](docs/SETUP.md#use-beam-from-a-lean-project) and through MCP as
-[`lean_run_at`](docs/MCP.md#public-tools). Because these probes can be issued
-concurrently, agents and tools can cheaply explore several "would this work here?" possibilities in
-the real module context.
+Beam is beta software, and its interfaces may change. See [Status](docs/STATUS.md) for current
+capabilities and limitations, and [Compatibility](docs/COMPATIBILITY.md) for supported targets.
 
-Together, the LSP extensions, CLI, and MCP interface are intended to make that loop cheaper and more
-structured than repeatedly creating scratch files or using full `lake build` runs as the inner loop.
+## Install and connect your agent
 
-Beam is implemented in Lean, which lets it integrate more directly with Lean server state, saved
-snapshots, and synchronization where that matters.
+Lean Beam is distributed in two ways:
 
-We have found Beam useful for proof repair, proof search experiments, proof translation and porting,
-autoformalization experiments, and regular AI-assisted Lean editing.
+- **A Lean toolchain that includes Beam:** follow [bundled Beam setup](docs/SETUP.md#use-beam-bundled-with-lean).
+  Use the commands provided by that toolchain for projects using the same Lean installation.
+- **A standalone installation:** on Linux or macOS, follow [checkout installation](docs/SETUP.md#install-beam-from-this-checkout)
+  with `elan` on `PATH`. The installer offers toolchains, agent skills, and MCP client registration.
 
-Feedback is welcome through GitHub issues or Lean Zulip. For structured bug reports from a local
-checkout, `lean-beam feedback-report --stdin` can produce a pasteable report card; see
-[docs/FEEDBACK.md](docs/FEEDBACK.md). Review non-confidential cards before posting them publicly;
-set `"confidential": true` in the feedback input JSON for a non-public workspace and never post that
-report publicly. Beam does not upload or submit the report.
+Windows support is [experimental](docs/STATUS.md#distribution). Native builds and CI do not
+establish an official elan Windows distribution path; that distribution is deferred pending the
+libuv investigation and fixes.
 
-Lean Beam is currently available as a preview. We are working to stabilize it into dependable agent
-tooling for everyday Lean use and prepare it for distribution with Lean. Until that work lands,
-Beam is installed separately, its interfaces may change, and its current scope and limitations are
-tracked in [docs/STATUS.md](docs/STATUS.md).
+Before updating an existing installation, follow [the upgrade guide](docs/MAINTENANCE.md#before-an-upgrade).
 
-Most readers should start with [Install](#install), then use [docs/SETUP.md](docs/SETUP.md) for
-toolchains, first CLI commands, agent-skill setup, and MCP registration. Release-facing changes are
-tracked in [CHANGELOG.md](CHANGELOG.md).
+Bundled binaries do not install an agent skill. For bundled Beam, install the
+[Lean agent skill](docs/SETUP.md#install-the-lean-skill-manually) from the matching Beam release,
+including its `references` directory, in your client's skill directory. To use MCP, register that
+toolchain's `bin/lean-beam-mcp` with your client; see [MCP setup](docs/SETUP.md#mcp-setup).
 
-## Current Beta Surface
-
-The current development line includes support for:
-
-- speculative Lean execution with [`runAt`](docs/STATUS.md#core-lean-surface)
-- incremental synchronization of Lean's view of a file after edits with
-  [`sync`](docs/SYNC_AND_DIAGNOSTICS.md#command-model)
-- actionable file information with [`todo`](docs/STATUS.md#core-lean-surface), including sorries,
-  holes, diagnostics, code actions, and incomplete proofs
-- creating development `.olean` checkpoints from an interactive session with
-  [`save`](docs/SYNC_AND_DIAGNOSTICS.md#command-model)
-- selected Lean/LSP features through the same
-  [CLI](docs/SETUP.md#use-beam-from-a-lean-project) and
-  [MCP](docs/MCP.md#public-tools) interfaces, including hover, signature help,
-  definitions, references, document/workspace symbols, and proof-state inspection
-- feedback report cards for bug reports and project feedback through
-  [`lean-beam feedback-report`](docs/FEEDBACK.md) and MCP
-  [`beam_feedback_report`](docs/FEEDBACK.md#mcp)
-
-See [docs/STATUS.md](docs/STATUS.md) for the current supported surface, known limitations, and
-release direction.
-
-Beam checkpoints accelerate the development loop by writing the Lean server's accepted state,
-including structured Lake options, dynamic libraries, and plugins already applied by the file
-worker. Modules with batch-only `moreLeanArgs` fail with `saveUnsupportedSetup`: move shared `-D`
-settings to `leanOptions`, or use `lake build` when the arguments are intentionally batch-only. A
-running Lean server is not guaranteed to pick up Lake workspace configuration changes; after such a
-change, run `lean-beam --root ROOT stop`, then start a new foreground `lean-beam serve` wrapper
-session before the next wrapper command that uses the Lean server. A successful
-checkpoint is normally sufficient while working; do not add an expensive clean build to every Beam
-loop. Final project validation should come from CI running `lake build` from clean Lake artifacts.
-If no successful clean CI result is available, or server-sensitive elaboration is suspected, use the
-one-time local batch check described in the
-[sync and diagnostics contract](docs/SYNC_AND_DIAGNOSTICS.md#development-checkpoints-and-batch-validation).
-
-## Install
-
-Install or update Beam from a Lean Beam checkout:
+For a standalone installation, run one of these commands from the root of a Beam checkout. The
+Codex and Claude commands install the skill and register MCP together; Pi uses the CLI skill:
 
 ```bash
-./scripts/install-beam.sh
+./scripts/install-beam.sh --codex --codex-mcp
+./scripts/install-beam.sh --claude --claude-mcp
+./scripts/install-beam.sh --pi # CLI skill only
 ```
 
-Run the installer again when you update the checkout and want the installed runtime to match it.
-Setup details, validated and compatible toolchains, agent-skill installation, MCP registration,
-direct CLI examples, installer locations, overrides, and offline advice live in
-[docs/SETUP.md](docs/SETUP.md).
+At the toolchain prompt, select the Lean versions used by your projects. The default uses compatible
+SDKs already installed through Elan and keeps active Beam targets whose SDKs are still available.
+When no compatible SDK is installed, the plan shows the checkout's pinned SDK as a download.
 
-Beam retains prior immutable runtime payloads so updates remain atomic. Use `lean-beam prune` to
-preview old installed state and follow the [prune guide](docs/SETUP.md#prune-old-installed-state)
-before applying cleanup.
+The standalone installer puts commands in `~/.local/bin`; make sure that directory is on `PATH`.
+Beam is installed once for your agent tools; you do not add it to each project's lakefile.
+For OpenCode, Mistral Vibe, Antigravity, manual MCP registration, additional toolchains, and offline setup, use
+[the setup guide](docs/SETUP.md). Toolchains are selected when installing; runtime requests do not
+build missing Beam components.
 
-Lean Beam fully validates exact toolchains listed in
-[`validated-lean-toolchains`](validated-lean-toolchains) and locally qualifies canonical RC/patch
-variants from [`compatible-lean-release-lines`](compatible-lean-release-lines). See
-[docs/SETUP.md](docs/SETUP.md#validated-and-compatible-toolchains) for bundle setup and
-[docs/CUSTOM_TOOLCHAINS.md](docs/CUSTOM_TOOLCHAINS.md) for explicitly accepted local Lean builds.
+### Verify the connection
 
-## Documentation Map
+Restart your agent client after installation or a registration change so it reloads its server
+configuration. In a new agent session, confirm that the Lean skill is available.
+[Client configuration checks](docs/SETUP.md#inspect-client-configuration) can
+diagnose missing files but cannot prove that a running client loaded the skill.
+From the Lean project, use `lean-beam --version` and `lean-beam doctor` to
+inspect the selected installation and project setup. For bundled commands, use the same
+`elan run SELECTOR` prefix described in [bundled setup](docs/SETUP.md#use-beam-bundled-with-lean).
 
-For users:
+For MCP, use the client's connected tools to call `beam_version`, then `lean_sync` for an existing
+Lean file with its absolute workspace root. The first identifies the running server; the second
+checks the client-to-Lean request path. See [MCP verification](docs/SETUP.md#verify-the-mcp-server)
+for details. A running server retains its original installation even after a launcher is updated;
+checking a newly launched command does not establish which version an existing client is using.
 
-- [docs/SETUP.md](docs/SETUP.md): install, toolchain, first-use, MCP, and installer reference.
-- [docs/CUSTOM_TOOLCHAINS.md](docs/CUSTOM_TOOLCHAINS.md): explicit local Lean toolchain support.
-- [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md): pre-stable compatibility policy and supported
-  targets.
-- [docs/ROCQ.md](docs/ROCQ.md): optional Rocq goal probes for Rocq-to-Lean porting.
-- [docs/FEEDBACK.md](docs/FEEDBACK.md): feedback report cards for useful bug reports.
-- [docs/STATUS.md](docs/STATUS.md): current scope, limitations, and direction.
-- [CHANGELOG.md](CHANGELOG.md): release-facing changes.
+## Documentation
 
-For agent workflows:
+Setup and workflows:
 
-- [skills/lean-beam/SKILL.md](skills/lean-beam/SKILL.md): Lean workflow contract.
-- [skills/rocq-beam/SKILL.md](skills/rocq-beam/SKILL.md): auxiliary Rocq workflow surface.
+- [Setup](docs/SETUP.md): install Beam, connect an agent, and verify the connection.
+- [Agent workflow](skills/lean-beam/SKILL.md): editing, speculative checks, and module checkpoints;
+  [workflow details](skills/lean-beam/references/workflow-details.md) cover the detailed procedures.
+- [Maintenance and recovery](docs/MAINTENANCE.md): upgrades, toolchain changes,
+  sessions, and pruning.
+- [Trust and proof confirmation](skills/lean-beam/references/trust-and-validation.md): checkpoints,
+  batch builds, and independent proof confirmation.
 
-For contributors and maintainers:
+Reference:
 
-- [CONTRIBUTING.md](CONTRIBUTING.md): commit, PR, and contributor workflow guidance.
-- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): maintainer workflow and implementation notes.
-- [docs/TESTING.md](docs/TESTING.md): developer test-suite guidance and coverage map.
-- [docs/SYNC_AND_DIAGNOSTICS.md](docs/SYNC_AND_DIAGNOSTICS.md): sync, refresh, save, progress,
-  diagnostics, and readiness contract.
-- [docs/MCP.md](docs/MCP.md): current MCP maintainer architecture and conformance notes.
-- [AGENTS.md](AGENTS.md): repo-specific agent instructions.
+- [MCP](docs/MCP.md) and [Sync and diagnostics](docs/SYNC_AND_DIAGNOSTICS.md): exact behavior,
+  result fields, errors, and guarantees.
+- [Status](docs/STATUS.md), [Compatibility](docs/COMPATIBILITY.md), and
+  [custom toolchains](docs/CUSTOM_TOOLCHAINS.md): capabilities, limitations, and supported targets.
+- [Changelog](CHANGELOG.md): release changes.
 
-## Contributing And Help
+Contributing:
 
-The main goal of the beta development cycle is to gather feedback from Lean users and tool authors.
+- [Contributing](CONTRIBUTING.md) and [agent instructions](AGENTS.md): repository workflow.
+- [Development](docs/DEVELOPMENT.md): architecture and maintainer guidance.
+- [Toolchain bundling](docs/TOOLCHAIN_BUNDLING.md): native runtime construction and distribution.
+- [Testing](docs/TESTING.md): suites and coverage.
+
+Beam is for non-adversarial development. Speculative requests isolate Lean elaboration state;
+they do not provide an OS sandbox for Lean IO. See
+[sandbox permissions](docs/SETUP.md#sandbox-and-network-permissions).
+
+Rocq goal probes and the Rocq agent skill live in the separate, frozen
+[rocq-beam](https://github.com/ejgallego/rocq-beam) project.
+
+## Help and feedback
+
 Bug reports, design feedback, and documentation improvements are welcome through
-[GitHub issues](https://github.com/leanprover/lean-beam/issues). Discussion is also welcome on the
+[GitHub issues](https://github.com/leanprover/lean-beam/issues) or
 [Lean Zulip](https://leanprover.zulipchat.com).
 
-Before contributing code or docs, read [CONTRIBUTING.md](CONTRIBUTING.md). Maintainer workflow notes
-live in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+For a structured bug report, use `lean-beam feedback-report --stdin` as described in the
+[feedback guide](docs/FEEDBACK.md). Beam returns the report locally. Review it before sharing;
+for a non-public workspace, set `"confidential": true` in the input and share only privately.
 
 ## License
 

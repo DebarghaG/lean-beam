@@ -17,8 +17,9 @@ beam_wrapper_last_owner_pid=""
 . tests/lib/tmp-guards.sh
 
 beam_wrapper_require_bins() {
-  beam_script="$PWD/scripts/lean-beam"
-  search_helper="$PWD/scripts/lean-beam-search"
+  : "${BEAM_TEST_INSTALLATION:?run tests/test-beam-slow.sh to construct the test installation}"
+  beam_script="$BEAM_TEST_INSTALLATION/bin/lean-beam"
+  search_helper="$BEAM_TEST_INSTALLATION/bin/lean-beam-search"
 
   if [ ! -x "$beam_script" ]; then
     echo "missing lean-beam wrapper at $beam_script" >&2
@@ -56,9 +57,6 @@ read_json_text_field() {
 import json, os, sys
 payload = json.loads(os.environ["BEAM_JSON_PAYLOAD"])
 path = sys.argv[1]
-if path == "ok" and "ok" not in payload:
-    print("false" if payload.get("error") is not None else "true")
-    raise SystemExit(0)
 value = payload
 try:
     for part in path.split("."):
@@ -304,10 +302,14 @@ assert_json_completed_file_progress() {
   shift 3
   assert_json_field_equals "$label" "$payload" "$prefix.done" true "$@"
   assert_json_field_absent "$label" "$payload" "$prefix.rangeStartLine" "$@"
+  assert_json_field_absent "$label" "$payload" "$prefix.range_start_line" "$@"
   assert_json_field_absent "$label" "$payload" "$prefix.line" "$@"
   assert_json_field_absent "$label" "$payload" "$prefix.totalLines" "$@"
-  if BEAM_JSON_PAYLOAD="$payload" json_text_has_field "$prefix.rangeEndLine"; then
-    assert_json_field_int_ge "$label" "$payload" "$prefix.rangeEndLine" 1 "$@"
+  assert_json_field_absent "$label" "$payload" "$prefix.total_lines" "$@"
+  assert_json_field_absent "$label" "$payload" "$prefix.rangeEndLine" "$@"
+  local end_key="$prefix.range_end_line"
+  if BEAM_JSON_PAYLOAD="$payload" json_text_has_field "$end_key"; then
+    assert_json_field_int_ge "$label" "$payload" "$end_key" 1 "$@"
   fi
 }
 
@@ -476,12 +478,11 @@ beam_wrapper_unregister_pid() {
 
 beam_wrapper_start_owner() {
   local root="$1"
-  local backend="${2:-lean}"
   local out="$root/.beam/test-owner.out"
   local err="$root/.beam/test-owner.err"
   local registry="$root/.beam/beam-daemon.json"
 
-  "$beam_script" --root "$root" serve "$backend" >"$out" 2>"$err" &
+  "$beam_script" --root "$root" serve >"$out" 2>"$err" &
   beam_wrapper_last_owner_pid="$!"
   beam_wrapper_register_pid "$beam_wrapper_last_owner_pid"
   if ! wait_for_file "$registry" "Beam session owner registry" 60 ||
@@ -526,4 +527,21 @@ beam_wrapper_mktemp_file() {
 
 beam_wrapper_registry_path() {
   printf '%s\n' "$1/.beam/beam-daemon.json"
+}
+
+# Compare a shell-independent command without parsing a rendered diagnostic.
+assert_json_file_command_equals() {
+  local label="$1" payload_file="$2" field="$3" executable="$4"
+  shift 4
+  python3 - "$label" "$payload_file" "$field" "$executable" "$@" <<'PYCOMMAND'
+import json
+from pathlib import Path
+import sys
+label, payload, field, executable, *arguments = sys.argv[1:]
+value = json.loads(Path(payload).read_text())
+for component in field.split("."):
+    value = value[component]
+expected = {"executable": executable, "arguments": arguments}
+assert value == expected, (label, value, expected)
+PYCOMMAND
 }

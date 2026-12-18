@@ -59,15 +59,15 @@ fi
     cat "$cmd_err" >&2
     exit 1
   fi
-  run_at_progress_done="$(BEAM_JSON_PAYLOAD="$cmd_out" read_json_text_field fileProgress.done)"
+  run_at_progress_done="$(BEAM_JSON_PAYLOAD="$cmd_out" read_json_text_field result.document_progress.done)"
   if [ "$run_at_progress_done" != "true" ] && [ "$run_at_progress_done" != "false" ]; then
-    echo "expected wrapper run-at to expose top-level fileProgress" >&2
+    echo "expected wrapper run-at to expose result.document_progress" >&2
     printf '%s\n' "$cmd_out" >&2
     cat "$cmd_err" >&2
     exit 1
   fi
-  if [ -n "$(BEAM_JSON_PAYLOAD="$cmd_out" read_json_text_field clientRequestId)" ]; then
-    echo "expected anonymous wrapper run-at to hide generated clientRequestId" >&2
+  if [ -n "$(BEAM_JSON_PAYLOAD="$cmd_out" read_json_text_field client_request_id)" ]; then
+    echo "expected anonymous wrapper run-at to hide generated client_request_id" >&2
     printf '%s\n' "$cmd_out" >&2
     cat "$cmd_err" >&2
     exit 1
@@ -83,7 +83,7 @@ fi
     exit 1
   fi
   if grep -q 'beam\[' "$cmd_err" || grep -q 'beam-wrapper-' "$cmd_err"; then
-    echo "expected anonymous wrapper progress stderr not to leak the generated clientRequestId" >&2
+    echo "expected anonymous wrapper progress stderr not to leak the generated client_request_id" >&2
     cat "$cmd_err" >&2
     exit 1
   fi
@@ -105,11 +105,11 @@ fi
   assert_json_file_field_equals "stale wrapper run-at" "$stale_version_out" \
     error.data.reason documentVersionMismatch "$stale_version_err"
   assert_json_file_field_equals "stale wrapper run-at" "$stale_version_out" \
-    error.data.expectedVersion "$stale_command_version" "$stale_version_err"
+    error.data.expected_version "$stale_command_version" "$stale_version_err"
   assert_json_file_field_equals "stale wrapper run-at" "$stale_version_out" \
-    error.data.acceptedVersion "$command_version" "$stale_version_err"
+    error.data.accepted_version "$command_version" "$stale_version_err"
   assert_json_file_field_equals "stale wrapper run-at" "$stale_version_out" \
-    error.data.currentVersion "$command_version" "$stale_version_err"
+    error.data.current_version "$command_version" "$stale_version_err"
   stale_version_uri="$(json_file_text_field "$stale_version_out" error.data.uri)"
   case "$stale_version_uri" in
     */CommandA.lean)
@@ -163,7 +163,7 @@ fi
     printf '%s\n' "$delimiter_out" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$delimiter_out" | grep -q 'answer : Nat'; then
+  if ! grep -q 'answer : Nat' <<< "$delimiter_out"; then
     echo "expected wrapper run-at -- delimiter path to keep the leading --stdin text as a comment" >&2
     printf '%s\n' "$delimiter_out" >&2
     exit 1
@@ -227,14 +227,14 @@ fi
     cat "$literal_newline_err" >&2
     exit 1
   fi
-  if [ -n "$(BEAM_JSON_PAYLOAD="$literal_newline_out" read_json_text_field clientRequestId)" ]; then
-    printf '%s\n' "expected wrapper literal-\\n probe to hide generated clientRequestId" >&2
+  if [ -n "$(BEAM_JSON_PAYLOAD="$literal_newline_out" read_json_text_field client_request_id)" ]; then
+    printf '%s\n' "expected wrapper literal-\\n probe to hide generated client_request_id" >&2
     printf '%s\n' "$literal_newline_out" >&2
     cat "$literal_newline_err" >&2
     exit 1
   fi
   if grep -q 'beam\[' "$literal_newline_err" || grep -q 'beam-wrapper-' "$literal_newline_err"; then
-    printf '%s\n' "expected wrapper literal-\\n stderr not to leak the generated clientRequestId" >&2
+    printf '%s\n' "expected wrapper literal-\\n stderr not to leak the generated client_request_id" >&2
     cat "$literal_newline_err" >&2
     exit 1
   fi
@@ -245,7 +245,7 @@ fi
     printf '%s\n' "$blank_ok_out" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$blank_ok_out" | grep -q 'answer : Nat'; then
+  if ! grep -q 'answer : Nat' <<< "$blank_ok_out"; then
     echo "expected wrapper blank-line probe at character 0 to expose answer type information" >&2
     printf '%s\n' "$blank_ok_out" >&2
     exit 1
@@ -262,7 +262,7 @@ fi
     cat "$blank_err" >&2
     exit 1
   fi
-  if ! grep -q 'run-at request failed before probe execution (invalidParams)' "$blank_err"; then
+  if ! grep -q 'run-at request returned an error (invalidParams)' "$blank_err"; then
     echo "expected wrapper blank-line invalid position path to distinguish request failure from probe failure" >&2
     cat "$blank_err" >&2
     exit 1
@@ -274,7 +274,7 @@ fi
     printf '%s\n' "$utf16_ok_out" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$utf16_ok_out" | grep -q 'Nat : Type'; then
+  if ! grep -q 'Nat : Type' <<< "$utf16_ok_out"; then
     echo "expected wrapper UTF-16 boundary probe to expose Nat type information" >&2
     printf '%s\n' "$utf16_ok_out" >&2
     exit 1
@@ -298,7 +298,7 @@ fi
     printf '%s\n' "$stats_out" >&2
     exit 1
   fi
-  run_at_count="$(BEAM_JSON_PAYLOAD="$stats_out" read_json_text_field result.byBackend.lean.ops.run_at.count)"
+  run_at_count="$(BEAM_JSON_PAYLOAD="$stats_out" read_json_text_field result.metrics.ops.run_at.count)"
   if [ "${run_at_count:-0}" -lt 1 ]; then
     echo "expected wrapper stats to record at least one run_at request" >&2
     printf '%s\n' "$stats_out" >&2
@@ -311,7 +311,7 @@ fi
     printf '%s\n' "$hover_out" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$hover_out" | grep -q 'answerA : Nat'; then
+  if ! grep -q 'answerA : Nat' <<< "$hover_out"; then
     echo "expected wrapper hover probe to expose answerA type information" >&2
     printf '%s\n' "$hover_out" >&2
     exit 1
@@ -323,7 +323,7 @@ fi
     printf '%s\n' "$signature_help_out" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$signature_help_out" | grep -q 'x y : Nat'; then
+  if ! grep -q 'x y : Nat' <<< "$signature_help_out"; then
     echo "expected wrapper signature-help probe to expose function parameter information" >&2
     printf '%s\n' "$signature_help_out" >&2
     exit 1
@@ -335,7 +335,7 @@ fi
     printf '%s\n' "$definition_out" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$definition_out" | grep -q 'CommandA.lean'; then
+  if ! grep -q 'CommandA.lean' <<< "$definition_out"; then
     echo "expected wrapper definition probe to point at CommandA.lean" >&2
     printf '%s\n' "$definition_out" >&2
     exit 1
@@ -347,7 +347,7 @@ fi
     printf '%s\n' "$references_nav_out" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$references_nav_out" | grep -q 'CommandA.lean'; then
+  if ! grep -q 'CommandA.lean' <<< "$references_nav_out"; then
     echo "expected wrapper references probe to include CommandA.lean" >&2
     printf '%s\n' "$references_nav_out" >&2
     exit 1
@@ -359,7 +359,7 @@ fi
     printf '%s\n' "$document_symbols_out" >&2
     exit 1
   fi
-  if [ "$(BEAM_JSON_PAYLOAD="$document_symbols_out" read_json_text_field result.0.name)" != "answerA" ]; then
+  if [ "$(BEAM_JSON_PAYLOAD="$document_symbols_out" read_json_text_field result.value.0.name)" != "answerA" ]; then
     echo "expected wrapper document-symbols probe to list answerA" >&2
     printf '%s\n' "$document_symbols_out" >&2
     exit 1
@@ -371,7 +371,7 @@ fi
     printf '%s\n' "$workspace_symbols_out" >&2
     exit 1
   fi
-  BEAM_JSON_PAYLOAD="$workspace_symbols_out" read_json_array_len result > /dev/null
+  BEAM_JSON_PAYLOAD="$workspace_symbols_out" read_json_array_len result.value > /dev/null
 
   goals_prev_out="$("$beam_script" goals before GoalSmoke.lean "$goal_version" 1 2)"
   if [ "$(BEAM_JSON_PAYLOAD="$goals_prev_out" read_json_text_field ok)" != "true" ]; then
@@ -397,52 +397,51 @@ fi
     exit 1
   fi
 
-  todo_out="$("$beam_script" todo TodoSmoke.lean "$todo_version" 13 0 14 0 --kind sorry --suggest none)"
+  todo_out="$("$beam_script" todo TodoSmoke.lean "$todo_version" 13 0 14 0 --kind sorry)"
   assert_json_field_equals "wrapper todo" "$todo_out" ok true
   assert_json_array_len_equals "wrapper todo" "$todo_out" result.items 1
   assert_json_field_equals "wrapper todo" "$todo_out" result.items.0.kind sorry
-  assert_json_field_equals "wrapper todo" "$todo_out" result.items.0.runAtPosition.line 13
-  assert_json_field_equals "wrapper todo" "$todo_out" result.items.0.runAtPosition.character 2
-  assert_json_field_absent "wrapper todo" "$todo_out" result.items.0.runAtText
+  assert_json_field_equals "wrapper todo" "$todo_out" result.items.0.run_at_position.line 13
+  assert_json_field_equals "wrapper todo" "$todo_out" result.items.0.run_at_position.character 2
 
   stats_out="$("$beam_script" stats)"
-  hover_count="$(BEAM_JSON_PAYLOAD="$stats_out" read_json_text_field result.byBackend.lean.ops.hover.count)"
+  hover_count="$(BEAM_JSON_PAYLOAD="$stats_out" read_json_text_field result.metrics.ops.hover.count)"
   if [ "${hover_count:-0}" -lt 1 ]; then
     echo "expected wrapper stats to record at least one hover request" >&2
     printf '%s\n' "$stats_out" >&2
     exit 1
   fi
-  signature_help_count="$(BEAM_JSON_PAYLOAD="$stats_out" read_json_text_field result.byBackend.lean.ops.signature_help.count)"
+  signature_help_count="$(BEAM_JSON_PAYLOAD="$stats_out" read_json_text_field result.metrics.ops.signature_help.count)"
   if [ "${signature_help_count:-0}" -lt 1 ]; then
     echo "expected wrapper stats to record at least one signature_help request" >&2
     printf '%s\n' "$stats_out" >&2
     exit 1
   fi
-  definition_count="$(BEAM_JSON_PAYLOAD="$stats_out" read_json_text_field result.byBackend.lean.ops.definition.count)"
+  definition_count="$(BEAM_JSON_PAYLOAD="$stats_out" read_json_text_field result.metrics.ops.definition.count)"
   if [ "${definition_count:-0}" -lt 1 ]; then
     echo "expected wrapper stats to record at least one definition request" >&2
     printf '%s\n' "$stats_out" >&2
     exit 1
   fi
-  references_count="$(BEAM_JSON_PAYLOAD="$stats_out" read_json_text_field result.byBackend.lean.ops.references.count)"
+  references_count="$(BEAM_JSON_PAYLOAD="$stats_out" read_json_text_field result.metrics.ops.references.count)"
   if [ "${references_count:-0}" -lt 1 ]; then
     echo "expected wrapper stats to record at least one references request" >&2
     printf '%s\n' "$stats_out" >&2
     exit 1
   fi
-  document_symbols_count="$(BEAM_JSON_PAYLOAD="$stats_out" read_json_text_field result.byBackend.lean.ops.document_symbols.count)"
+  document_symbols_count="$(BEAM_JSON_PAYLOAD="$stats_out" read_json_text_field result.metrics.ops.document_symbols.count)"
   if [ "${document_symbols_count:-0}" -lt 1 ]; then
     echo "expected wrapper stats to record at least one document_symbols request" >&2
     printf '%s\n' "$stats_out" >&2
     exit 1
   fi
-  workspace_symbols_count="$(BEAM_JSON_PAYLOAD="$stats_out" read_json_text_field result.byBackend.lean.ops.workspace_symbols.count)"
+  workspace_symbols_count="$(BEAM_JSON_PAYLOAD="$stats_out" read_json_text_field result.metrics.ops.workspace_symbols.count)"
   if [ "${workspace_symbols_count:-0}" -lt 1 ]; then
     echo "expected wrapper stats to record at least one workspace_symbols request" >&2
     printf '%s\n' "$stats_out" >&2
     exit 1
   fi
-  goals_count="$(BEAM_JSON_PAYLOAD="$stats_out" read_json_text_field result.byBackend.lean.ops.goals.count)"
+  goals_count="$(BEAM_JSON_PAYLOAD="$stats_out" read_json_text_field result.metrics.ops.goals.count)"
   if [ "${goals_count:-0}" -lt 2 ]; then
     echo "expected wrapper stats to record at least two goals requests" >&2
     printf '%s\n' "$stats_out" >&2

@@ -7,6 +7,8 @@ Author: Emilio J. Gallego Arias
 import Lean
 import Beam.Broker.Client
 import Beam.Broker.Protocol
+import Beam.Broker.Transport
+import Beam.System
 
 open Lean
 
@@ -18,6 +20,22 @@ def testWorkspaceId : Beam.Broker.WorkspaceId :=
 /-- Keep test broker requests bounded without imposing production-scale timing assumptions. -/
 def testBrokerRequestTimeoutMs : Nat :=
   120000
+
+/-- Raw reads for EOF fixtures. The caller abandons the connection on timeout or failure. -/
+def receiveSocketBytes (client : Beam.Broker.Transport.Connection) (size : Nat) :
+    IO (Option ByteArray) := do
+  let .tcp socket _ := client
+  let received ← Std.Internal.UV.TCP.Socket.recv? socket size.toUInt64
+  let some (some result) ← Beam.waitTaskWithTimeout received.result? 2000
+    | throw <| IO.userError "output peer read did not complete"
+  IO.ofExcept result
+
+def requirePeerEof (client : Beam.Broker.Transport.Connection) : IO Unit := do
+  let .tcp _ pending := client
+  unless (Beam.Broker.Transport.Framing.Buffer.unreadBytes (← pending.get)).isEmpty do
+    throw <| IO.userError "output peer retained extra bytes before EOF"
+  unless (← receiveSocketBytes client 1).isNone do
+    throw <| IO.userError "output peer received extra bytes instead of EOF"
 
 /--
 Address ordinary fixture requests to the workspace created by the broker test harness.
@@ -69,7 +87,7 @@ def runClientWithProgress
     match stream with
     | .fileProgress clientRequestId? progress =>
         progressRef.modify fun seen => seen.push { clientRequestId?, progress }
-    | .diagnostic .. | .response .. => pure ()
+    | .diagnostic .. | .workspaceOutput .. | .response .. => pure ()
   let resp ←
     match result with
     | .ok response => pure response
@@ -102,16 +120,6 @@ def requireUpdateFileResult
   match fromJson? payload with
   | .ok result => pure result
   | .error err => throw <| IO.userError s!"{label}: failed to decode update result: {err}"
-
-def expectNoReplayDiagnosticsField (label : String) (payload : Json) : IO Unit := do
-  match payload.getObjVal? "diagnostics" with
-  | .ok diagnostics =>
-      match diagnostics.getObjVal? "items" with
-      | .ok items =>
-          throw <| IO.userError
-            s!"expected {label} payload to omit replayed diagnostics, got {items.compress}"
-      | .error _ => pure ()
-  | .error _ => pure ()
 
 def requireFinalStreamResponse
     (label : String)
@@ -220,32 +228,29 @@ def expectErrCode (resp : Beam.Broker.Response) (code : String) : IO Unit := do
   | .successResult .. =>
       throw <| IO.userError s!"expected error {code}, got success {(toJson resp).compress}"
   | .errorResult failure =>
-      if failure.error.code != code && failure.error.code != "-32602" then
+      if failure.error.code != code then
         throw <| IO.userError s!"expected error {code}, got {(toJson resp).compress}"
 
-def expectOpCountAtLeast (payload : Json) (backend op : String) (minCount : Nat) : IO Unit := do
-  let byBackend ← IO.ofExcept <| payload.getObjVal? "byBackend"
-  let backendPayload ← IO.ofExcept <| byBackend.getObjVal? backend
-  let ops ← IO.ofExcept <| backendPayload.getObjVal? "ops"
+def expectOpCountAtLeast (payload : Json) (op : String) (minCount : Nat) : IO Unit := do
+  let metrics ← IO.ofExcept <| payload.getObjVal? "metrics"
+  let ops ← IO.ofExcept <| metrics.getObjVal? "ops"
   let opPayload ← IO.ofExcept <| ops.getObjVal? op
   let count ← IO.ofExcept <| opPayload.getObjValAs? Nat "count"
   if count < minCount then
-    throw <| IO.userError s!"expected {backend}/{op} count >= {minCount}, got {count}"
+    throw <| IO.userError s!"expected {op} count >= {minCount}, got {count}"
 
-def expectBackendMetricAtLeast (payload : Json) (backend field : String) (minCount : Nat) : IO Unit := do
-  let byBackend ← IO.ofExcept <| payload.getObjVal? "byBackend"
-  let backendPayload ← IO.ofExcept <| byBackend.getObjVal? backend
-  let count ← IO.ofExcept <| backendPayload.getObjValAs? Nat field
+def expectMetricAtLeast (payload : Json) (field : String) (minCount : Nat) : IO Unit := do
+  let metrics ← IO.ofExcept <| payload.getObjVal? "metrics"
+  let count ← IO.ofExcept <| metrics.getObjValAs? Nat field
   if count < minCount then
-    throw <| IO.userError s!"expected {backend}.{field} >= {minCount}, got {count}"
+    throw <| IO.userError s!"expected {field} >= {minCount}, got {count}"
 
-def expectOpMetricAtLeast (payload : Json) (backend op field : String) (minCount : Nat) : IO Unit := do
-  let byBackend ← IO.ofExcept <| payload.getObjVal? "byBackend"
-  let backendPayload ← IO.ofExcept <| byBackend.getObjVal? backend
-  let ops ← IO.ofExcept <| backendPayload.getObjVal? "ops"
+def expectOpMetricAtLeast (payload : Json) (op field : String) (minCount : Nat) : IO Unit := do
+  let metrics ← IO.ofExcept <| payload.getObjVal? "metrics"
+  let ops ← IO.ofExcept <| metrics.getObjVal? "ops"
   let opPayload ← IO.ofExcept <| ops.getObjVal? op
   let count ← IO.ofExcept <| opPayload.getObjValAs? Nat field
   if count < minCount then
-    throw <| IO.userError s!"expected {backend}/{op}.{field} >= {minCount}, got {count}"
+    throw <| IO.userError s!"expected {op}.{field} >= {minCount}, got {count}"
 
 end BeamTest.Broker.TestUtil

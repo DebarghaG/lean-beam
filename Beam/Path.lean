@@ -4,15 +4,15 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Author: Emilio J. Gallego Arias
 -/
 
-import Lean
+import Beam.System
 
 namespace Beam
 
-/-- Return whether `path` itself is a regular file, without following symbolic links. -/
+/-- Recognize an ordinary file without following the final link or accepting a reparse point.
+Missing paths and observation failures return false; use `observeEntry` to retain those distinctions. -/
 def regularNonSymlinkFile (path : System.FilePath) : IO Bool := do
   try
-    let metadata ← path.symlinkMetadata
-    pure (metadata.type == IO.FS.FileType.file)
+    pure ((← observeEntry path) == .file)
   catch _ =>
     pure false
 
@@ -33,9 +33,11 @@ partial def resolvePathForCreation (path : System.FilePath) : IO System.FilePath
   catch
   | .noFileOrDirectory .. =>
       let some parent := path.parent
-        | throw <| IO.userError s!"cannot resolve a creation parent for '{path}'"
+        | throw <| IO.Error.invalidArgument (some path.toString) 0
+            "cannot resolve a creation parent"
       let some name := path.fileName
-        | throw <| IO.userError s!"cannot resolve a creation leaf for '{path}'"
+        | throw <| IO.Error.invalidArgument (some path.toString) 0
+            "cannot resolve a creation leaf"
       -- Resolve before normalizing: lexical normalization would give the wrong meaning to `..`
       -- after an existing symbolic-link ancestor. Normalize only the rebuilt canonical path.
       pure <| ((← resolvePathForCreation parent) / name).normalize
@@ -44,6 +46,13 @@ partial def resolvePathForCreation (path : System.FilePath) : IO System.FilePath
 /-- Resolve `path`, interpreting relative paths under an already-resolved `root`. -/
 def resolvePathAgainstRoot (root path : System.FilePath) : IO System.FilePath :=
   resolveExistingPath <| if path.isAbsolute then path else root / path
+
+private def canonicalPathKey (path : System.FilePath) : String :=
+  if System.Platform.isWindows then path.normalize.toString.toLower else path.toString
+
+/-- Compare already canonical recorded paths without consulting the filesystem, including cleanup. -/
+def sameCanonicalPath (left right : System.FilePath) : Bool :=
+  canonicalPathKey left == canonicalPathKey right
 
 /--
 Compare two filesystem paths after resolving their canonical spelling.
@@ -61,19 +70,33 @@ def sameFilePath (a b : System.FilePath) : IO Bool := do
 /--
 Return `path` relative to `root` when the path is exactly the root or is under the root directory.
 
-This is a pure string-level boundary check. Callers that need platform alias or symlink handling
-should resolve both paths first with `resolveExistingPath` / `resolvePathAgainstRoot`.
+This is a pure string-level boundary check. Inputs should use a common spelling with native
+separators; this function does not normalize separators, case, `.` / `..`, or symbolic links.
+Callers that need filesystem containment should resolve both paths first with `resolveExistingPath`
+/ `resolvePathAgainstRoot`.
 -/
 def pathRelativeToRoot? (root path : System.FilePath) : Option String := do
   let rootStr := root.toString
   let pathStr := path.toString
-  let rootPrefix := rootStr ++ s!"{System.FilePath.pathSeparator}"
-  if pathStr.startsWith rootPrefix then
-    some <| (pathStr.drop rootPrefix.length).toString
-  else if pathStr == rootStr then
+  let separator := String.singleton System.FilePath.pathSeparator
+  -- Filesystem roots already end in a separator (for example `/` or `C:\`).
+  let rootPrefix := if rootStr.endsWith separator then rootStr else rootStr ++ separator
+  if pathStr == rootStr then
     some "."
+  else if pathStr.startsWith rootPrefix then
+    some <| (pathStr.drop rootPrefix.length).toString
   else
     none
+
+/--
+Check containment of already canonical paths using the same platform identity as `sameCanonicalPath`.
+
+Resolve filesystem aliases before calling this function. The comparison does not change the path
+spelling retained for document identity or display.
+-/
+def isCanonicalPathWithinRoot (root path : System.FilePath) : Bool :=
+  (pathRelativeToRoot? (System.FilePath.mk <| canonicalPathKey root)
+    (System.FilePath.mk <| canonicalPathKey path)).isSome
 
 /--
 Return `path` relative to `root` when possible, otherwise return the original path spelling.

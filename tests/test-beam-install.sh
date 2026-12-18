@@ -16,9 +16,16 @@ cd "$(dirname "$0")/.."
 . tests/lib/install-fixtures.sh
 # shellcheck source=tests/lib/wait.sh
 . tests/lib/wait.sh
+# shellcheck source=tests/lib/toolchain-registry.sh
+. tests/lib/toolchain-registry.sh
 
 BEAM_TEST_SUITE="${BEAM_TEST_SUITE:-install}"
 BEAM_INSTALL_TEST_PRESEED_ELAN="${BEAM_INSTALL_TEST_PRESEED_ELAN:-auto}"
+
+if ! validated_registry_entries="$(beam_test_read_registry_entries validated-lean-toolchains)"; then
+  echo "failed to read validated Lean toolchain registry" >&2
+  exit 1
+fi
 
 tmp_root="$(mktemp -d /tmp/beam-install-XXXXXX)"
 declare -a installed_owner_pids=()
@@ -52,28 +59,36 @@ export CLAUDE_HOME="$tmp_root/claude"
 export PI_CODING_AGENT_DIR="$tmp_root/pi-agent"
 export OPENCODE_CONFIG_DIR="$tmp_root/opencode"
 export VIBE_HOME="$tmp_root/vibe"
+export BEAM_AGY_HOME="$tmp_root/agy-home"
+export NO_COLOR=1
 export BEAM_INSTALL_ROOT="$tmp_root/install-root"
+unset CLAUDE_CONFIG_DIR
 
 mkdir -p "$HOME" "$BEAM_INSTALL_ROOT"
 
 run_step "install prune" bash tests/test-beam-prune.sh
+run_step "install publication" bash tests/test-install-publication.sh
+run_step "install lock cleanup" bash tests/test-install-lock.sh
+run_step "installer setup summary" python3 tests/test-install-summary.py
+
+install_admission_start="$(date +%s)"
+printf '[%s] installer admission and interactive plans\n' "$BEAM_TEST_SUITE"
 
 validated_toolchains=()
 while IFS= read -r line; do
   [ -n "$line" ] || continue
   validated_toolchains+=("$line")
-done < <(grep -v '^[[:space:]]*#' validated-lean-toolchains | sed '/^[[:space:]]*$/d')
+done <<< "$validated_registry_entries"
 toolchain="$(awk 'NR==1 {print $1}' lean-toolchain)"
 if [ -z "$toolchain" ]; then
   echo "missing pinned Lean toolchain in lean-toolchain" >&2
   exit 1
 fi
-if ! printf '%s\n' ${validated_toolchains[@]+"${validated_toolchains[@]}"} | grep -qxF "$toolchain"; then
+if ! printf '%s\n' ${validated_toolchains[@]+"${validated_toolchains[@]}"} | grep -xF "$toolchain" >/dev/null; then
   echo "pinned Lean toolchain is not in validated-lean-toolchains: $toolchain" >&2
   exit 1
 fi
 source_checkout="$tmp_root/source-checkout"
-beam_lsp_plugin_shared_lib="$(beam_shared_lib_name beam_Beam_LSP)"
 
 assert_doctor_contains() {
   local label="$1"
@@ -87,6 +102,22 @@ assert_doctor_not_contains() {
   local output="$2"
   local unexpected="$3"
   assert_output_not_contains "$label doctor output" "$output" "$unexpected"
+}
+
+assert_cli_error_json() {
+  local payload_file="$1"
+  local expected_code="$2"
+  local expected_message_fragment="${3:-}"
+  python3 - "$payload_file" "$expected_code" "$expected_message_fragment" <<'PY'
+import json, pathlib, sys
+
+response = json.loads(pathlib.Path(sys.argv[1]).read_text())
+error = response.get("error", {})
+if response.get("ok") is not False or error.get("code") != sys.argv[2]:
+    raise SystemExit(f"expected {sys.argv[2]} error response, got {response!r}")
+if sys.argv[3] and sys.argv[3] not in error.get("message", ""):
+    raise SystemExit(f"expected error message to contain {sys.argv[3]!r}, got {response!r}")
+PY
 }
 
 assert_symlink_target() {
@@ -103,18 +134,15 @@ assert_symlink_target() {
 
 assert_runtime_layout() {
   local runtime_root="$1"
-  assert_file "$runtime_root/Beam.lean"
-  assert_file "$runtime_root/Beam/Broker/Server.lean"
-  assert_file "$runtime_root/Beam/LSP/Save.lean"
-  assert_file "$runtime_root/Beam/LSP/DiagnosticsBarrier.lean"
-  assert_file "$runtime_root/validated-lean-toolchains"
-  assert_file "$runtime_root/compatible-lean-release-lines"
-  assert_file "$runtime_root/custom-lean-toolchains"
+  assert_file "$runtime_root/LICENSE"
+  for source in Beam.lean Beam lakefile.lean lake-manifest.json lean-toolchain \
+      validated-lean-toolchains compatible-lean-release-lines custom-lean-toolchains; do
+    assert_not_exists "$runtime_root/$source"
+  done
   assert_file "$runtime_root/libexec/beam-cli"
-  assert_file "$runtime_root/libexec/beam-daemon"
+  assert_not_exists "$runtime_root/libexec/beam-daemon"
   assert_not_exists "$runtime_root/libexec/beam-client"
   assert_file "$runtime_root/libexec/lean-beam-mcp"
-  assert_file "$runtime_root/libexec/$beam_lsp_plugin_shared_lib"
   assert_not_exists "$runtime_root/.lake/build"
   assert_file "$runtime_root/bin/lean-beam"
   assert_file "$runtime_root/bin/lean-beam-search"
@@ -138,60 +166,42 @@ with open(manifest_path, "r", encoding="utf-8") as f:
     manifest = json.load(f)
 layout = json.loads(os.environ["BEAM_INSTALL_LAYOUT_JSON"])
 
-if manifest.get("schemaVersion") != 3:
+if manifest.get("schemaVersion") != 4:
     raise SystemExit(f"unexpected manifest schemaVersion: {manifest.get('schemaVersion')}")
 if manifest.get("payloadHash") != expected_payload:
-    raise SystemExit(f"unexpected manifest payloadHash: {manifest.get('payloadHash')}")
-if manifest.get("createdWithToolchains") != expected_toolchains:
-    raise SystemExit(
-        f"unexpected manifest createdWithToolchains: {manifest.get('createdWithToolchains')}"
-    )
-if "toolchain" in manifest or "toolchains" in manifest:
-    raise SystemExit("manifest contains an obsolete toolchain field")
-actual_source_commit = manifest.get("sourceCommit", None)
-if expected_source_commit:
-    if actual_source_commit != expected_source_commit:
-        raise SystemExit(f"unexpected manifest sourceCommit: {actual_source_commit}")
-else:
-    if actual_source_commit is not None:
-        raise SystemExit(f"expected manifest sourceCommit to be null or absent in non-git install copy: {actual_source_commit}")
-
-artifacts = manifest.get("artifacts")
-if not isinstance(artifacts, dict):
-    raise SystemExit("manifest artifacts payload is missing")
-
-root_files = artifacts.get("rootFiles")
-source_dirs = artifacts.get("sourceDirs")
-runtime_paths = artifacts.get("runtimePaths")
-wrapper_paths = artifacts.get("wrapperPaths")
-
-expected_root_files = set(layout.get("rootFiles") or [])
-expected_source_dirs = set(layout.get("sourceDirs") or [])
-expected_runtime_paths = set(layout.get("runtimePaths") or [])
-expected_wrapper_paths = set(layout.get("wrapperPaths") or [])
-
-if set(root_files or []) != expected_root_files:
-    raise SystemExit(f"unexpected manifest rootFiles: {root_files}")
-if set(source_dirs or []) != expected_source_dirs:
-    raise SystemExit(f"unexpected manifest sourceDirs: {source_dirs}")
-if set(runtime_paths or []) != expected_runtime_paths:
-    raise SystemExit(f"unexpected manifest runtimePaths: {runtime_paths}")
-if set(wrapper_paths or []) != expected_wrapper_paths:
-    raise SystemExit(f"unexpected manifest wrapperPaths: {wrapper_paths}")
-
+    raise SystemExit("unexpected installation generation")
+if manifest.get("sourceCommit") != (expected_source_commit or None):
+    raise SystemExit("unexpected source revision")
+if any(key in manifest for key in ['createdWithToolchains','toolchains','toolchain']):
+    raise SystemExit("manifest contains an obsolete selection/provenance list")
+components = manifest['components']
+if [target['toolchain'] for target in components['targets']] != expected_toolchains:
+    raise SystemExit("manifest does not name the constructed target set")
+artifacts = manifest['artifacts']
+if not isinstance(artifacts, list):
+    raise SystemExit("missing artifact inventory")
+by_path = {entry['destination']:entry for entry in artifacts}
+if len(by_path) != len(artifacts):
+    raise SystemExit("duplicate artifact paths")
+import hashlib
 runtime_root = os.path.dirname(manifest_path)
-for rel in root_files or []:
-    path = os.path.join(runtime_root, rel)
-    if not os.path.isfile(path) or os.path.islink(path):
-        raise SystemExit(f"manifest rootFiles entry is not a regular runtime file: {path}")
-for rel in source_dirs or []:
-    path = os.path.join(runtime_root, rel)
-    if not os.path.isdir(path) or os.path.islink(path):
-        raise SystemExit(f"manifest sourceDirs entry is not a runtime directory: {path}")
-for rel in (runtime_paths or []) + (wrapper_paths or []):
-    path = os.path.join(runtime_root, rel)
-    if not os.path.isfile(path) or os.path.islink(path):
-        raise SystemExit(f"manifest executable/file entry is not a regular runtime file: {path}")
+for relative, entry in by_path.items():
+    path = os.path.join(runtime_root, relative)
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise SystemExit(f"inventory file is missing or symlinked: {path}")
+    with open(path,'rb') as stream:
+        if hashlib.sha256(stream.read()).hexdigest() != entry['hash']:
+            raise SystemExit(f"wrong published file hash: {path}")
+for relative in (layout['rootFiles'] + layout['runtimePaths'] + layout['wrapperPaths']):
+    if relative not in by_path:
+        raise SystemExit(f"required artifact missing from inventory: {relative}")
+for target in components['targets']:
+    if not os.path.isabs(target['lean']):
+        raise SystemExit("standalone target compiler is not a fixed installation path")
+    for role in ['daemon','plugin']:
+        if target[role] not in by_path or not target[role].startswith('runtimes/'):
+            raise SystemExit(f"unowned target component: {target}")
+
 PY
 }
 
@@ -229,59 +239,24 @@ path_without_elan() {
   )
 }
 
-assert_bundle_layout() {
-  local bundle_root="$1"
-  shift
-  local metadata_files=()
-  local metadata=""
-  local expected_toolchain=""
-  local found=""
-  while IFS= read -r metadata; do
-    [ -n "$metadata" ] || continue
-    metadata_files+=("$metadata")
-  done < <(find "$bundle_root" -name metadata.json | sort)
-  if [ "${#metadata_files[@]}" -eq 0 ]; then
-    echo "missing bundle metadata under $bundle_root" >&2
+assert_no_construction_state() {
+  local install_root="$1"
+  local version=""
+  assert_not_exists "$install_root/state"
+  for version in "$install_root"/versions/*; do
+    assert_not_exists "$version/.construction"
+  done
+  if compgen -G "$install_root/.staging-*" > /dev/null; then
+    echo "construction retained a staging tree under $install_root" >&2
     exit 1
   fi
-  for expected_toolchain in "$@"; do
-    found=""
-    for metadata in ${metadata_files[@]+"${metadata_files[@]}"}; do
-      if grep -F "\"toolchain\": \"$expected_toolchain\"" "$metadata" > /dev/null; then
-        found="$metadata"
-        break
-      fi
-    done
-    if [ -z "$found" ]; then
-      echo "bundle metadata does not mention expected toolchain $expected_toolchain under $bundle_root" >&2
-      exit 1
-    fi
-    if ! grep -F '"schemaVersion": 2' "$found" > /dev/null; then
-      echo "bundle metadata does not include schemaVersion 2 in $found" >&2
-      exit 1
-    fi
-    if ! grep -F '"toolchainFingerprint"' "$found" > /dev/null; then
-      echo "bundle metadata does not include toolchainFingerprint in $found" >&2
-      exit 1
-    fi
-    local workspace
-    workspace="$(dirname "$found")/workspace"
-    assert_file "$workspace/.lean-beam-bundle-workspace"
-    assert_file "$workspace/Beam.lean"
-    assert_file "$workspace/Beam/Broker/Server.lean"
-    assert_file "$workspace/Beam/LSP/Save.lean"
-    assert_file "$workspace/Beam/LSP/DiagnosticsBarrier.lean"
-    assert_file "$workspace/.lake/build/bin/beam-daemon"
-    assert_not_exists "$workspace/.lake/build/bin/beam-client"
-    assert_file "$workspace/.lake/build/lib/$beam_lsp_plugin_shared_lib"
-  done
 }
 
 run_install_from_source() {
   preseed_elan_home "$HOME/.elan" ${validated_toolchains[@]+"${validated_toolchains[@]}"}
   (
     cd "$source_checkout"
-    bash scripts/install-beam.sh --dont-ask "$@" > /dev/null
+    ELAN_HOME="$HOME/.elan" bash scripts/install-beam.sh --dont-ask "$@" > /dev/null
   )
 }
 
@@ -307,13 +282,7 @@ assert_install_rejects_marker() {
   remove_tmp_file "$marker_err"
 }
 
-rsync -a \
-  --exclude='.git' \
-  --exclude='.lake/' \
-  --exclude='.beam/' \
-  --exclude='.codex-worktrees/' \
-  ./ "$source_checkout"/
-assert_not_exists "$source_checkout/.git"
+beam_test_overlay_install_source . "$source_checkout"
 path_no_elan="$(path_without_elan)"
 if PATH="$path_no_elan" command -v elan >/dev/null 2>&1; then
   echo "failed to construct a PATH without elan for the negative install test" >&2
@@ -467,95 +436,19 @@ assert_install_rejects_marker \
   "$symlink_marker_root" \
   'refusing to use non-file Beam install root marker'
 
-unsupported_install_err="$(mktemp "$tmp_root/install-unsupported-toolchain-XXXXXX")"
-if (
-  cd "$source_checkout"
-  bash scripts/install-beam.sh --toolchain leanprover/lean4:v4.26.0 < /dev/null > /dev/null 2>"$unsupported_install_err"
-); then
-  echo "expected install to fail when an unsupported toolchain is requested explicitly" >&2
-  cat "$unsupported_install_err" >&2
-  remove_tmp_file "$unsupported_install_err"
-  exit 1
-fi
-if ! grep -q 'unsupported Lean toolchain requested for install: leanprover/lean4:v4.26.0' "$unsupported_install_err"; then
-  echo "expected unsupported installer toolchain failure to name the rejected toolchain" >&2
-  cat "$unsupported_install_err" >&2
-  remove_tmp_file "$unsupported_install_err"
-  exit 1
-fi
-remove_tmp_file "$unsupported_install_err"
-assert_not_exists "$BEAM_INSTALL_ROOT/current"
-assert_version_count "$BEAM_INSTALL_ROOT/versions" 0
-assert_not_exists "$BEAM_INSTALL_ROOT/state"
-
-invalid_validated_err="$(mktemp "$tmp_root/install-invalid-validated-XXXXXX")"
-printf '%s\n' 'leanprover/lean4:v4.32.0-rc01' > "$source_checkout/validated-lean-toolchains"
-if (
-  cd "$source_checkout"
-  bash scripts/install-beam.sh --toolchain "$toolchain" < /dev/null > /dev/null 2>"$invalid_validated_err"
-); then
-  cp validated-lean-toolchains "$source_checkout/validated-lean-toolchains"
-  echo "expected install to reject a noncanonical validated toolchain registry entry" >&2
-  cat "$invalid_validated_err" >&2
-  remove_tmp_file "$invalid_validated_err"
-  exit 1
-fi
-cp validated-lean-toolchains "$source_checkout/validated-lean-toolchains"
-assert_contains "$invalid_validated_err" 'invalid validated Lean toolchain: leanprover/lean4:v4.32.0-rc01'
-remove_tmp_file "$invalid_validated_err"
-
-compatible_plan_home="$tmp_root/compatible-plan-home"
-compatible_plan_install_root="$tmp_root/compatible-plan-install-root"
-compatible_plan_err="$(mktemp "$tmp_root/install-compatible-plan-XXXXXX")"
-mkdir -p "$compatible_plan_home"
-if (
-  cd "$source_checkout"
-  HOME="$compatible_plan_home" BEAM_INSTALL_ROOT="$compatible_plan_install_root" \
-    bash scripts/install-beam.sh --toolchain leanprover/lean4:v4.31.0-rc1 \
-      < /dev/null > /dev/null 2>"$compatible_plan_err"
-); then
-  echo "expected compatible release-line install plan to stop without write confirmation" >&2
-  remove_tmp_file "$compatible_plan_err"
-  exit 1
-fi
-assert_contains "$compatible_plan_err" 'leanprover/lean4:v4.31.0-rc1 (release-line compatible)'
-assert_contains "$compatible_plan_err" 'without confirmation'
-assert_not_contains "$compatible_plan_err" 'unsupported Lean toolchain requested for install'
-remove_tmp_file "$compatible_plan_err"
-assert_not_exists "$compatible_plan_install_root"
-
-no_prompt_home="$tmp_root/no-prompt-home"
-no_prompt_install_root="$tmp_root/no-prompt-install-root"
-mkdir -p "$no_prompt_home"
-no_prompt_err="$(mktemp "$tmp_root/install-no-prompt-XXXXXX")"
-if (
-  cd "$source_checkout"
-  HOME="$no_prompt_home" BEAM_INSTALL_ROOT="$no_prompt_install_root" \
-    bash scripts/install-beam.sh < /dev/null > /dev/null 2>"$no_prompt_err"
-); then
-  echo "expected install to fail non-interactively without --dont-ask" >&2
-  cat "$no_prompt_err" >&2
-  remove_tmp_file "$no_prompt_err"
-  exit 1
-fi
-assert_contains "$no_prompt_err" 'without confirmation'
-remove_tmp_file "$no_prompt_err"
-assert_not_exists "$no_prompt_home/.local"
-assert_not_exists "$no_prompt_install_root"
-
 invalid_approval_home="$tmp_root/invalid-approval-home"
 invalid_approval_install_root="$tmp_root/invalid-approval-install-root"
 invalid_approval_transcript="$tmp_root/install-invalid-approval-transcript"
 mkdir -p "$invalid_approval_home"
 if beam_install_run_interactive_from_source \
     "$invalid_approval_transcript" "$invalid_approval_home" "$invalid_approval_install_root" \
-    $'\n\n\nmaybe\n'; then
+    $'\n\nmaybe\n'; then
   echo "expected interactive install to reject an unknown write approval response" >&2
   cat "$invalid_approval_transcript" >&2
   exit 1
 fi
-assert_contains "$invalid_approval_transcript" 'Write Locations'
-assert_contains "$invalid_approval_transcript" 'Allow lean-beam to write to these locations?'
+assert_contains "$invalid_approval_transcript" 'Install Plan'
+assert_contains_literal "$invalid_approval_transcript" 'Allow lean-beam to write to these locations? [y/N]'
 assert_contains "$invalid_approval_transcript" 'unknown write-permission response: maybe'
 assert_not_exists "$invalid_approval_install_root"
 remove_tmp_file "$invalid_approval_transcript"
@@ -566,43 +459,460 @@ change_alias_transcript="$tmp_root/install-change-alias-transcript"
 mkdir -p "$change_alias_home"
 if beam_install_run_interactive_from_source \
     "$change_alias_transcript" "$change_alias_home" "$change_alias_install_root" \
-    $'\n\n\nc\n\n\nN\n'; then
+    $'\n\nc\n\n\nN\n'; then
   echo "expected interactive install to stop after change alias then denied write permission" >&2
   cat "$change_alias_transcript" >&2
   exit 1
 fi
-assert_contains "$change_alias_transcript" 'Write Locations'
+assert_contains "$change_alias_transcript" 'Install Plan'
 assert_contains "$change_alias_transcript" 'Change Locations'
 assert_contains_literal "$change_alias_transcript" "Command directory [$change_alias_home/.local/bin]"
 assert_contains_literal "$change_alias_transcript" "Runtime install root [$change_alias_install_root]"
-assert_contains_literal "$change_alias_transcript" "Command directory: $change_alias_home/.local/bin"
-assert_contains_literal "$change_alias_transcript" "Runtime root: $change_alias_install_root"
-assert_contains "$change_alias_transcript" 'cancelled before: Write Locations'
+assert_contains "$change_alias_transcript" "commands .*$change_alias_home/.local/bin"
+assert_contains "$change_alias_transcript" "runtime .*$change_alias_install_root"
+assert_contains "$change_alias_transcript" 'cancelled before installation'
 assert_not_exists "$change_alias_install_root"
 remove_tmp_file "$change_alias_transcript"
+
+test_agy_selection_aliases() {
+  local choice=""
+  local transcript="$tmp_root/agy-selection-transcript"
+  local selection_home="$tmp_root/agy-selection-home"
+  local selection_root="$tmp_root/agy-selection-root"
+  mkdir -p "$selection_home"
+  for choice in agy antigravity a all; do
+    if beam_install_run_interactive_from_source "$transcript" "$selection_home" "$selection_root" \
+        $'\n'"$choice"$'\nN\n'; then
+      echo "expected interactive install to stop when write permission is denied" >&2
+      return 1
+    fi
+    assert_contains "$transcript" 'cancelled before installation'
+    python3 - "$transcript" "$choice" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+transcript = Path(sys.argv[1]).read_text()
+plan = transcript.split("Install Plan", 1)[1].split("Allow lean-beam", 1)[0]
+labels = set(re.findall(r"^  (\w+(?: \w+)* (?:skills|MCP))\s+", plan, re.MULTILINE))
+skills = {"Codex", "Claude Code", "Pi Agent", "OpenCode", "Mistral Vibe", "Antigravity"}
+clients = skills - {"Pi Agent"}
+expected = {"Antigravity skills", "Antigravity MCP"}
+if sys.argv[2] in ("a", "all"):
+    expected = {f"{agent} skills" for agent in skills} | {f"{agent} MCP" for agent in clients}
+assert labels == expected, (sys.argv[2], labels, expected)
+PY
+  done
+  assert_not_exists "$selection_root"
+}
+
+test_agy_mcp_config() {
+  (
+    cd "$source_checkout" || exit
+    python3 - "$tmp_root" <<'PYTHON_AGY'
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+
+root = Path(sys.argv[1]).resolve()
+bin_home = root / "bin with spaces"
+command = str(bin_home / "lean-beam-mcp")
+new_entry = {"command": command, "disabled": False}
+expected_config = {"mcpServers": {"lean-beam": new_entry}}
+bash = shutil.which("bash")
+runtime = Path(".lake/build/bin/beam-install-runtime").resolve()
+essential_bin = root / "agy-essential-bin"
+essential_bin.mkdir()
+for name in ("awk", "basename", "cat", "chmod", "cmp", "cp", "date", "dirname", "elan",
+             "env", "find", "grep", "ln", "mkdir", "mktemp", "mv", "readlink", "rm", "rmdir",
+             "sed", "sha256sum", "shasum", "sort", "stat", "tr", "uname"):
+    if tool := shutil.which(name):
+        (essential_bin / name).symlink_to(tool)
+env = dict(os.environ, PATH=str(essential_bin))
+assert shutil.which("python3", path=env["PATH"]) is None
+assert shutil.which("agy", path=env["PATH"]) is None
+
+
+def shell(home, program, *args):
+    return [bash, "-c", '. scripts/install-beam.sh\nset_agy_home "$1"\nshift\n' + program,
+            "agy-fixture", str(home), *map(str, args)]
+
+
+def registration(home, action="write", interactive=False):
+    return shell(home, """
+        set_bin_home "$1"
+        dont_ask="$2"
+        register_agy_mcp=1
+        validate_requested_location_config
+        if [ "$3" = write ]; then
+          plan_agy_mcp_registration
+          register_agy_mcp_server
+        fi
+        """, bin_home, "0" if interactive else "1", action)
+
+
+def run(argv, environment=env):
+    return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, env=environment, text=True, timeout=20)
+
+
+def fixture(label, raw=None, mode=0o640):
+    home = root / f"agy-{label}"
+    path = home / ".gemini/config/mcp_config.json"
+    if raw is not None:
+        path.parent.mkdir(parents=True)
+        path.write_bytes(raw)
+        path.chmod(mode)
+    return home, path
+
+
+def assert_no_staging(path):
+    assert not list(path.parent.glob(".mcp_config.json.lean-beam-*")), path
+
+
+def refuse(result, message, path, raw=None):
+    assert result.returncode != 0 and message in result.stdout, result.stdout
+    if raw is not None:
+        assert path.read_bytes() == raw, path
+    assert_no_staging(path)
+
+
+valid = rb"""{
+  "user": 42,
+  "mcpServers": {
+    "other": {"command": "/bin/echo", "env": {"API_KEY": "secret-do-not-print"}},
+    "lean-beam": {
+      "command": "/old",
+      "enabledTools": ["lean_goal"],
+      "disabledTools": ["lean_run_code"],
+      "env": {"LABEL": "caf\u00e9"},
+      "timeoutSeconds": 30,
+      "args": [],
+      "cwd": "/workspace",
+      "headers": {"custom": "\uD83D\uDE00"},
+      "custom": {"nested": [true, null]},
+      "apiKey": "sk-SECRET-TRAILING"
+    }
+  }
+}
+"""
+home, path = fixture("no-python-or-agy", valid)
+expected = json.loads(valid)
+expected["mcpServers"]["lean-beam"].update(new_entry)
+result = run(registration(home))
+assert result.returncode == 0 and not result.stdout, result.stdout
+payload = path.read_bytes()
+assert b"\n" in payload[:-1] and payload.endswith(b"\n"), payload
+assert json.loads(payload) == expected
+assert stat.S_IMODE(path.stat().st_mode) == 0o640
+assert_no_staging(path)
+installed = path.stat()
+result = run(registration(home, interactive=True))
+assert result.returncode == 0 and not result.stdout, result.stdout
+assert (path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes()) == (
+    installed.st_ino, installed.st_mtime_ns, payload)
+
+for label, raw in (
+    ("absent", None),
+    ("zero-byte", b""),
+    ("whitespace", b" \t\r\n"),
+    ("bom-blank", b"\xef\xbb\xbf \t\r\n"),
+    ("bom", b'\xef\xbb\xbf{"user": "kept"}\n'),
+):
+    home, path = fixture(label, raw)
+    result = run(registration(home))
+    assert result.returncode == 0 and not result.stdout, result.stdout
+    expected = {**expected_config, "user": "kept"} if label == "bom" else expected_config
+    assert json.loads(path.read_bytes()) == expected
+    assert stat.S_IMODE(path.stat().st_mode) == (0o600 if raw is None else 0o640)
+
+home, path = fixture("missing-command", b'{"mcpServers":{"lean-beam":{"timeout":60}}}')
+result = run(registration(home))
+assert result.returncode == 0 and not result.stdout, result.stdout
+assert json.loads(path.read_bytes()) == {"mcpServers": {"lean-beam": {**new_entry, "timeout": 60}}}
+
+for label, raw, message in (
+    ("malformed", b"{not json\n", "invalid Antigravity MCP config"),
+    ("root", b"[]", "root JSON value must be an object"),
+    ("servers-array", b'{"mcpServers":[]}', "'mcpServers' must be a JSON object"),
+    ("servers-null", b'{"mcpServers":null}', "'mcpServers' must be a JSON object"),
+    ("duplicate", rb'{"mcpServers":{"other":{"nested":{"SECRET_DUP":1,"SECRET_\u0044UP":2}}}}', "not valid JSON"),
+    ("nan", b'{"value":NaN}', "invalid Antigravity MCP config"),
+    ("infinity", b'{"value":Infinity}', "invalid Antigravity MCP config"),
+    ("negative-infinity", b'{"value":-Infinity}', "invalid Antigravity MCP config"),
+    ("leading-zero", b'{"value":01}', "invalid Antigravity MCP config"),
+    ("bad-exponent", b'{"value":1e+}', "invalid Antigravity MCP config"),
+    ("oversized", b" " * (1024 * 1024 + 1), "1 MiB size limit"),
+    ("double-bom", b"\xef\xbb\xbf\xef\xbb\xbf{}", "invalid Antigravity MCP config"),
+    ("non-rfc-blank", b"\x0b", "invalid Antigravity MCP config"),
+    ("comments-only", b"// only a comment\n", "comments or trailing commas"),
+    ("line-comments", b'{// user settings\n"other": true}', "comments or trailing commas"),
+    ("trailing-comma", b'{"other": true,}', "comments or trailing commas"),
+    ("lone-high-surrogate", rb'{"s":"\ud800"}', "lone UTF-16 surrogate"),
+    ("lone-low-surrogate", rb'{"s":"\udc00"}', "lone UTF-16 surrogate"),
+):
+    home, path = fixture(label, raw)
+    result = run(registration(home))
+    refuse(result, message, path, raw)
+    if message == "comments or trailing commas":
+        assert "agy mcp add" in result.stdout, result.stdout
+    assert "SECRET_DUP" not in result.stdout, result.stdout
+
+# Lean < 4.37 cannot safely re-serialize 0e-20, while Lean >= 4.37 serializes it as 0.
+zero_exp_raw = b'{"n":0e-20}'
+home, path = fixture("zero-exp", zero_exp_raw)
+result = run(registration(home))
+if result.returncode == 0:
+    assert not result.stdout, result.stdout
+    assert json.loads(path.read_bytes()) == {**expected_config, "n": 0}
+    assert_no_staging(path)
+else:
+    refuse(result, "cannot safely serialize", path, zero_exp_raw)
+
+for label, entry, reason in (
+    ("entry-null", None, "must be a JSON object"),
+    ("disabled", {"disabled": True}, "'disabled' must be false or absent"),
+    ("disabled-number", {"disabled": 0}, "'disabled' must be a boolean"),
+    ("url", {"url": "https://example.invalid"}, "remote transport"),
+    ("server-url", {"serverUrl": "https://example.invalid"}, "remote transport"),
+    ("http-url", {"httpUrl": None}, "remote transport"),
+    ("args", {"args": ["--custom"]}, "'args' must be an empty array, Beam's --toolset flag, or absent"),
+    ("args-object", {"args": {}}, "'args' must be an array of strings"),
+    ("command-array", {"command": ["/old"]}, "'command' must be a string"),
+    ("transport", {"transport": "http"}, "'transport' must specify stdio"),
+    ("type", {"type": "sse"}, "'type' must specify stdio"),
+    ("cwd", {"cwd": {}}, "'cwd' must be a string or absent"),
+    ("env-array", {"env": []}, "'env' must be a JSON object"),
+    ("env-value", {"env": {"NUMBER": 1}}, "'env' must be a JSON object"),
+    ("enabled-object", {"enabledTools": {}}, "'enabledTools' must be an array of strings"),
+    ("disabled-item", {"disabledTools": [1]}, "'disabledTools' must be an array of strings"),
+    ("timeout-string", {"timeoutSeconds": "ten minutes"}, "'timeoutSeconds' must be an integer"),
+    ("timeout-float", {"timeoutSeconds": 2.5}, "'timeoutSeconds' must be an integer"),
+):
+    raw = json.dumps({"mcpServers": {"lean-beam": entry}}, indent=2).encode()
+    home, path = fixture(label, raw)
+    result = run(registration(home))
+    refuse(result, "conflicting 'mcpServers.lean-beam'", path, raw)
+    assert reason in result.stdout, (label, result.stdout)
+
+home, path = fixture("physical-parent", valid)
+alias_home = root / "agy-alias"
+alias_home.symlink_to(home, target_is_directory=True)
+result = run(registration(alias_home / "." / "missing"))
+assert result.returncode == 0 and not result.stdout, result.stdout
+assert (home / "missing/.gemini/config/mcp_config.json").is_file()
+assert path.read_bytes() == valid
+
+target = root / "agy-link-target.json"
+target.write_bytes(valid)
+for label, message in (
+    ("symlink", "symlinked Antigravity MCP config"),
+    ("directory", "non-regular Antigravity MCP config"),
+    ("fifo", "non-regular Antigravity MCP config"),
+    ("read-only", "read-only Antigravity MCP config"),
+):
+    home, path = fixture(label, valid if label == "read-only" else None, 0o444)
+    if label == "symlink":
+        path.parent.mkdir(parents=True)
+        path.symlink_to(target)
+    elif label == "directory":
+        path.mkdir(parents=True)
+    elif label == "fifo":
+        path.parent.mkdir(parents=True)
+        os.mkfifo(path)
+    if label == "read-only" and os.geteuid() == 0:
+        continue
+    refuse(run(registration(home, action="preflight")), message, path)
+    refuse(run(registration(home)), message, path)
+assert target.read_bytes() == valid
+
+
+def interactive(argv, replies, before_reply=lambda: None, initial=b""):
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(argv, stdin=slave, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, env=env)
+    os.close(slave)
+    try:
+        if initial:
+            os.write(master, initial)
+        preview = b""
+        while b"Allow this edit? [y/N]" not in preview:
+            ready, _, _ = select.select([proc.stdout], [], [], 10)
+            assert ready, preview
+            chunk = os.read(proc.stdout.fileno(), 4096)
+            assert chunk, preview
+            preview += chunk
+        before_reply()
+        os.write(master, replies)
+        output, _ = proc.communicate(timeout=20)
+        return proc.returncode, preview.decode(), (preview + output).decode()
+    finally:
+        os.close(master)
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+
+
+def installer(home, *args):
+    # Exercise real admission, publication and the native writer with a prebuilt construction tool.
+    # Skip generation assembly here; the full installer tests assemble and publish real runtimes.
+    return shell(home, """
+        set_install_root "$1"
+        set_bin_home "$2"
+        shift 2
+        ensure_runtime_artifacts() { printf 'fixture build reached\n'; }
+        prepare_install_version() {
+          prepared_version_root="$versions_root/fixture"
+          mkdir -p "$prepared_version_root/bin"
+          remove_owned_staging_dir "$1"
+        }
+        main --toolchain "$(<lean-toolchain)" --agy-mcp "$@"
+        """, root / f"{home.name}-runtime", root / f"{home.name}-bin", *args)
+
+
+home, path = fixture("decline-preview", valid)
+rc, preview, transcript = interactive(installer(home, "--agy"), b"N\n", initial=b"Y\n")
+assert rc != 0 and "cancelled before editing" in transcript, transcript
+assert str(path) in preview and 'fixture build reached' in preview, preview
+assert '-  "command": "/old"\n' in preview and '+  "disabled": false\n' in preview, preview
+assert all(secret not in transcript for secret in
+           ("sk-SECRET-TRAILING", "apiKey", "secret-do-not-print", "API_KEY", "/bin/echo")), transcript
+assert path.read_bytes() == valid
+assert not (root / f"{home.name}-runtime/current").exists()
+assert not (root / f"{home.name}-bin").exists()
+assert not (path.parent / "skills").exists()
+assert_no_staging(path)
+
+home, path = fixture("lifecycle-invalid", b'{"mcpServers":null}')
+refuse(run(installer(home, "--dont-ask", "--agy")), "'mcpServers' must be a JSON object", path)
+assert not (root / f"{home.name}-runtime/current").exists()
+assert not (root / f"{home.name}-bin").exists()
+assert not (path.parent / "skills").exists()
+
+if sys.platform.startswith("linux") and not os.access("/sys", os.W_OK):
+    protected = Path("/sys") / root.name
+else:
+    locked = root / "locked-agy-ancestor"
+    locked.mkdir(mode=0o500)
+    protected = locked / "missing"
+if not os.access(protected.parent, os.W_OK):
+    result = run(installer(protected, "--dont-ask"))
+    assert result.returncode != 0 and "not writable and searchable" in result.stdout, result.stdout
+    assert "fixture build reached" not in result.stdout, result.stdout
+
+home, path = fixture("closed-stdin")
+argv = installer(home, "--dont-ask")
+argv[2] = "exec 0<&-\n" + argv[2]
+result = run(argv)
+assert result.returncode == 0, result.stdout
+assert "MCP: registered this run" in result.stdout, result.stdout
+after = path.stat()
+result = run(argv)
+assert result.returncode == 0 and "MCP: already registered" in result.stdout, result.stdout
+assert (path.stat().st_ino, path.stat().st_mtime_ns) == (after.st_ino, after.st_mtime_ns)
+
+home, path = fixture("interactive-new")
+rc, preview, transcript = interactive(registration(home, interactive=True), b"y\n")
+assert rc == 0 and '"mcpServers":' in preview and command in preview, transcript
+assert json.loads(path.read_bytes()) == expected_config
+
+home, path = fixture("interactive-empty", b" \n")
+rc, preview, transcript = interactive(registration(home, interactive=True), b"n\n")
+assert rc != 0 and '"mcpServers":' in preview, transcript
+assert path.read_bytes() == b" \n"
+assert_no_staging(path)
+
+concurrent = b'{"changed": true}\n'
+home, path = fixture("concurrent-edit", valid)
+rc, _, transcript = interactive(registration(home, interactive=True), b"y\n",
+                                lambda: path.write_bytes(concurrent))
+assert rc != 0 and "changed before writing" in transcript, transcript
+assert path.read_bytes() == concurrent
+assert_no_staging(path)
+
+home, path = fixture("concurrent-symlink", valid)
+def introduce_symlink():
+    path.unlink()
+    path.symlink_to(target)
+
+rc, _, transcript = interactive(registration(home, interactive=True), b"y\n", introduce_symlink)
+assert rc != 0 and "symlinked Antigravity MCP config" in transcript, transcript
+assert path.is_symlink() and target.read_bytes() == valid
+assert_no_staging(path)
+
+home, path = fixture("concurrent-create")
+def create_competing():
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(concurrent)
+
+rc, _, transcript = interactive(registration(home, interactive=True), b"y\n", create_competing)
+assert rc != 0 and "changed before writing" in transcript, transcript
+assert path.read_bytes() == concurrent
+assert_no_staging(path)
+
+for label, override, message in (
+    ("stat-failure", "stat() { return 1; }", "cannot read Antigravity MCP config permissions"),
+    ("replace-failure", "mv() { return 1; }", "cannot replace Antigravity MCP config"),
+):
+    home, path = fixture(label, valid)
+    result = run(shell(home, f"""
+        set_bin_home "$1"
+        dont_ask=1
+        register_agy_mcp=1
+        validate_requested_location_config
+        plan_agy_mcp_registration
+        {override}
+        register_agy_mcp_server
+    """, bin_home))
+    refuse(result, message, path, valid)
+
+if Path("/dev/full").exists():
+    home, path = fixture("write-full", valid)
+    token = subprocess.check_output(
+        [str(runtime), "agy-mcp", "plan", str(path), command, "--toolset", "full"],
+        text=True, timeout=20,
+    ).strip()
+    with open("/dev/full", "wb") as full_out:
+        result = subprocess.run(
+            [str(runtime), "agy-mcp", "render", str(path), command, "--toolset", "full", token],
+            stdout=full_out, stderr=subprocess.PIPE, text=True, timeout=20,
+        )
+    assert result.returncode != 0, result.stderr
+PYTHON_AGY
+  )
+}
+
+run_step "Antigravity selection aliases" test_agy_selection_aliases
 
 interactive_home="$tmp_root/interactive-home"
 interactive_install_root="$tmp_root/interactive-install-root"
 interactive_transcript="$tmp_root/install-interactive-transcript"
 mkdir -p "$interactive_home"
-if ! beam_install_run_interactive_from_source "$interactive_transcript" "$interactive_home" "$interactive_install_root" $'\n\n\nY\n'; then
+if ! beam_install_run_interactive_from_source "$interactive_transcript" "$interactive_home" "$interactive_install_root" $'\n\nY\n'; then
   echo "expected interactive default install to succeed" >&2
   cat "$interactive_transcript" >&2
   exit 1
 fi
-assert_contains "$interactive_transcript" 'Prebuild toolchains'
-assert_contains "$interactive_transcript" 'Lean agent skill targets to install'
-assert_contains "$interactive_transcript" 'MCP clients'
-assert_contains "$interactive_transcript" 'commands'
-assert_contains "$interactive_transcript" 'Write Locations'
-assert_contains "$interactive_transcript" 'Lean Beam will create or update the following locations:'
-assert_contains "$interactive_transcript" 'Command directory'
-assert_contains "$interactive_transcript" 'Runtime root'
-assert_contains "$interactive_transcript" 'Bundle cache'
-assert_contains "$interactive_transcript" 'Source build output'
-assert_contains "$interactive_transcript" 'Allow lean-beam to write to these locations?'
+assert_contains "$interactive_transcript" 'Build Beam for'
+assert_contains "$interactive_transcript" 'Configure coding agents'
+assert_contains "$interactive_transcript" 'Install Plan'
+assert_not_contains "$interactive_transcript" 'Write Locations'
+assert_not_contains "$interactive_transcript" 'Bundle cache'
+assert_contains "$interactive_transcript" 'source build'
+assert_contains_literal "$interactive_transcript" 'Allow lean-beam to write to these locations? [y/N]'
 assert_contains "$interactive_transcript" 'building beam runtime artifacts'
 assert_contains "$interactive_transcript" 'MCP restart'
+assert_contains "$interactive_transcript" 'lean-beam doctor clients'
+assert_not_contains "$interactive_transcript" 'Agent Setup This Run'
 assert_not_contains "$interactive_transcript" 'Allow this edit?'
 assert_file "$interactive_install_root/.lean-beam-install-root"
 assert_file "$interactive_home/.local/bin/lean-beam"
@@ -610,7 +920,16 @@ assert_not_exists "$interactive_home/.codex"
 assert_not_exists "$interactive_home/.claude"
 assert_not_exists "$interactive_home/.pi"
 assert_not_exists "$interactive_home/.config/opencode"
+assert_not_exists "$CODEX_HOME"
+assert_not_exists "$CLAUDE_HOME"
+assert_not_exists "$PI_CODING_AGENT_DIR"
+assert_not_exists "$OPENCODE_CONFIG_DIR"
+assert_not_exists "$VIBE_HOME"
+assert_not_exists "$BEAM_AGY_HOME"
+assert_not_exists "$interactive_home/.claude.json"
 remove_tmp_file "$interactive_transcript"
+
+run_step "Antigravity MCP config validation, writes, and approvals" test_agy_mcp_config
 
 interactive_claude_home="$tmp_root/interactive-claude-home"
 interactive_claude_install_root="$tmp_root/interactive-claude-install-root"
@@ -624,21 +943,21 @@ beam_install_setup_mcp_cli_stubs "$interactive_mcp_stub_bin" "$interactive_mcp_s
 if BEAM_TEST_MCP_STUB_LOG="$interactive_mcp_stub_log" PATH="$interactive_mcp_stub_bin:$PATH" \
     beam_install_run_interactive_from_source \
       "$interactive_claude_transcript" "$interactive_claude_home" "$interactive_claude_install_root" \
-      $'\n\n3\nchange\n\n\n'"$interactive_claude_config"$'\nN\n'; then
+      $'\nclaude\nchange\n\n\n\n'"$interactive_claude_config"$'\nN\n'; then
   echo "expected interactive Claude MCP install to stop when write permission is denied" >&2
   cat "$interactive_claude_transcript" >&2
   exit 1
 fi
-assert_contains "$interactive_claude_transcript" 'Write Locations'
+assert_contains "$interactive_claude_transcript" 'Install Plan'
 assert_contains "$interactive_claude_transcript" 'Change Locations'
 assert_contains "$interactive_claude_transcript" 'Command directory'
 assert_contains "$interactive_claude_transcript" 'Runtime install root'
 assert_contains_literal "$interactive_claude_transcript" \
   "Claude Code user config [$interactive_claude_home/.claude.json]"
-assert_contains_literal "$interactive_claude_transcript" "$interactive_claude_config"
-assert_contains_literal "$interactive_claude_transcript" "Claude Code config: $interactive_claude_config"
-assert_contains "$interactive_claude_transcript" 'Allow lean-beam to write to these locations?'
-assert_contains "$interactive_claude_transcript" 'cancelled before: Write Locations'
+assert_contains "$interactive_claude_transcript" "Claude Code MCP .*$interactive_claude_config"
+assert_not_exists "$interactive_claude_config_home"
+assert_contains_literal "$interactive_claude_transcript" 'Allow lean-beam to write to these locations? [y/N]'
+assert_contains "$interactive_claude_transcript" 'cancelled before installation'
 assert_not_exists "$interactive_claude_install_root"
 assert_not_exists "$interactive_claude_home/.claude.json"
 remove_tmp_file "$interactive_claude_transcript"
@@ -652,21 +971,21 @@ interactive_codex_transcript="$tmp_root/install-interactive-codex-transcript"
 mkdir -p "$interactive_codex_home"
 if beam_install_run_interactive_from_source \
     "$interactive_codex_transcript" "$interactive_codex_home" "$interactive_codex_install_root" \
-    $'\n\n2\nchange\n'"$interactive_codex_custom_bin"$'\n'"$interactive_codex_custom_runtime"$'\n'"$interactive_codex_custom_home"$'\nN\n'; then
+    $'\ncodex\nchange\n'"$interactive_codex_custom_bin"$'\n'"$interactive_codex_custom_runtime"$'\n'"$interactive_codex_custom_home"$'\nN\n'; then
   echo "expected interactive Codex MCP install to stop when write permission is denied" >&2
   cat "$interactive_codex_transcript" >&2
   exit 1
 fi
-assert_contains "$interactive_codex_transcript" 'Write Locations'
+assert_contains "$interactive_codex_transcript" 'Install Plan'
 assert_contains "$interactive_codex_transcript" 'Change Locations'
 assert_contains_literal "$interactive_codex_transcript" "Command directory [$interactive_codex_home/.local/bin]"
 assert_contains_literal "$interactive_codex_transcript" "Runtime install root [$interactive_codex_install_root]"
 assert_contains_literal "$interactive_codex_transcript" "Codex home [$CODEX_HOME]"
-assert_contains_literal "$interactive_codex_transcript" "Command directory: $interactive_codex_custom_bin"
-assert_contains_literal "$interactive_codex_transcript" "Runtime root: $interactive_codex_custom_runtime"
-assert_contains_literal "$interactive_codex_transcript" "Codex home: $interactive_codex_custom_home"
-assert_contains_literal "$interactive_codex_transcript" "Codex config: $interactive_codex_custom_home/config.toml"
-assert_contains "$interactive_codex_transcript" 'cancelled before: Write Locations'
+assert_contains "$interactive_codex_transcript" "commands .*$interactive_codex_custom_bin"
+assert_contains "$interactive_codex_transcript" "runtime .*$interactive_codex_custom_runtime"
+assert_contains "$interactive_codex_transcript" "Codex skills .*$interactive_codex_custom_home/skills/lean-beam"
+assert_contains "$interactive_codex_transcript" "Codex MCP .*$interactive_codex_custom_home/config.toml"
+assert_contains "$interactive_codex_transcript" 'cancelled before installation'
 assert_not_exists "$interactive_codex_custom_bin"
 assert_not_exists "$interactive_codex_custom_runtime"
 assert_not_exists "$interactive_codex_custom_home"
@@ -680,56 +999,120 @@ interactive_opencode_transcript="$tmp_root/install-interactive-opencode-transcri
 mkdir -p "$interactive_opencode_home"
 if beam_install_run_interactive_from_source \
     "$interactive_opencode_transcript" "$interactive_opencode_home" "$interactive_opencode_install_root" \
-    $'\n\n4\nchange\n'"$interactive_opencode_custom_bin"$'\n'"$interactive_opencode_custom_runtime"$'\nN\n'; then
+    $'\nopencode\nchange\n'"$interactive_opencode_custom_bin"$'\n'"$interactive_opencode_custom_runtime"$'\n\nN\n'; then
   echo "expected interactive OpenCode MCP install to stop when write permission is denied" >&2
   cat "$interactive_opencode_transcript" >&2
   exit 1
 fi
-assert_contains "$interactive_opencode_transcript" 'Write Locations'
+assert_contains "$interactive_opencode_transcript" 'Install Plan'
 assert_contains "$interactive_opencode_transcript" 'Change Locations'
 assert_contains_literal "$interactive_opencode_transcript" "Command directory [$interactive_opencode_home/.local/bin]"
 assert_contains_literal "$interactive_opencode_transcript" "Runtime install root [$interactive_opencode_install_root]"
-assert_contains_literal "$interactive_opencode_transcript" "Command directory: $interactive_opencode_custom_bin"
-assert_contains_literal "$interactive_opencode_transcript" "Runtime root: $interactive_opencode_custom_runtime"
-assert_contains "$interactive_opencode_transcript" 'Manual follow-up'
-assert_contains_literal "$interactive_opencode_transcript" 'OpenCode MCP registration requires manual steps after install.'
-assert_not_contains "$interactive_opencode_transcript" 'Run after install: opencode mcp add'
-assert_not_contains "$interactive_opencode_transcript" 'MCP command:'
-assert_contains "$interactive_opencode_transcript" 'cancelled before: Write Locations'
+assert_contains "$interactive_opencode_transcript" "commands .*$interactive_opencode_custom_bin"
+assert_contains "$interactive_opencode_transcript" "runtime .*$interactive_opencode_custom_runtime"
+assert_contains "$interactive_opencode_transcript" 'OpenCode MCP .*manual setup after install'
+assert_not_contains "$interactive_opencode_transcript" 'Manual Step Required'
+assert_contains "$interactive_opencode_transcript" 'cancelled before installation'
 assert_not_exists "$interactive_opencode_custom_bin"
 assert_not_exists "$interactive_opencode_custom_runtime"
 remove_tmp_file "$interactive_opencode_transcript"
 
 interactive_vibe_home="$tmp_root/interactive-vibe-home"
 interactive_vibe_install_root="$tmp_root/interactive-vibe-install-root"
-interactive_vibe_custom_home="$tmp_root/interactive-vibe-sandbox"
 interactive_vibe_custom_bin="$tmp_root/interactive-vibe-bin"
 interactive_vibe_custom_runtime="$tmp_root/interactive-vibe-runtime"
 interactive_vibe_transcript="$tmp_root/install-interactive-vibe-transcript"
 mkdir -p "$interactive_vibe_home"
 if beam_install_run_interactive_from_source \
     "$interactive_vibe_transcript" "$interactive_vibe_home" "$interactive_vibe_install_root" \
-    $'\n\n5\nchange\n'"$interactive_vibe_custom_bin"$'\n'"$interactive_vibe_custom_runtime"$'\n'"$interactive_vibe_custom_home"$'\nN\n'; then
+    $'\nvibe\nchange\n'"$interactive_vibe_custom_bin"$'\n'"$interactive_vibe_custom_runtime"$'\n\nN\n'; then
   echo "expected interactive Mistral Vibe MCP install to stop when write permission is denied" >&2
   cat "$interactive_vibe_transcript" >&2
   exit 1
 fi
-assert_contains "$interactive_vibe_transcript" 'Write Locations'
+assert_contains "$interactive_vibe_transcript" 'Install Plan'
 assert_contains "$interactive_vibe_transcript" 'Change Locations'
 assert_contains_literal "$interactive_vibe_transcript" "Command directory [$interactive_vibe_home/.local/bin]"
 assert_contains_literal "$interactive_vibe_transcript" "Runtime install root [$interactive_vibe_install_root]"
-assert_contains_literal "$interactive_vibe_transcript" "Mistral Vibe home [$VIBE_HOME]"
-assert_contains_literal "$interactive_vibe_transcript" "Mistral Vibe home: $interactive_vibe_custom_home"
-assert_contains_literal "$interactive_vibe_transcript" "Mistral Vibe config: $interactive_vibe_custom_home/config.toml"
-assert_contains "$interactive_vibe_transcript" 'cancelled before: Write Locations'
+assert_contains "$interactive_vibe_transcript" "commands .*$interactive_vibe_custom_bin"
+assert_contains "$interactive_vibe_transcript" "runtime .*$interactive_vibe_custom_runtime"
+assert_contains "$interactive_vibe_transcript" 'Mistral Vibe MCP .*manual setup after install'
+assert_not_contains "$interactive_vibe_transcript" 'Manual Step Required'
+assert_contains "$interactive_vibe_transcript" 'cancelled before installation'
 assert_not_exists "$interactive_vibe_custom_bin"
 assert_not_exists "$interactive_vibe_custom_runtime"
-assert_not_exists "$interactive_vibe_custom_home"
 remove_tmp_file "$interactive_vibe_transcript"
 
-run_step "install default runtime" run_install_from_source
+interactive_agy_home="$tmp_root/interactive-agy-home"
+interactive_agy_install_root="$tmp_root/interactive-agy-install-root"
+interactive_agy_custom_home="$tmp_root/interactive-agy-sandbox"
+interactive_agy_custom_bin="$tmp_root/interactive-agy-bin"
+interactive_agy_custom_runtime="$tmp_root/interactive-agy-runtime"
+interactive_agy_transcript="$tmp_root/install-interactive-agy-transcript"
+mkdir -p "$interactive_agy_home"
+if BEAM_TEST_MCP_STUB_LOG="$interactive_mcp_stub_log" PATH="$interactive_mcp_stub_bin:$PATH" \
+    beam_install_run_interactive_from_source \
+      "$interactive_agy_transcript" "$interactive_agy_home" "$interactive_agy_install_root" \
+      $'\nagy\nchange\n'"$interactive_agy_custom_bin"$'\n'"$interactive_agy_custom_runtime"$'\n'"$interactive_agy_custom_home"$'\nN\n'; then
+  echo "expected interactive Antigravity MCP install to stop when write permission is denied" >&2
+  cat "$interactive_agy_transcript" >&2
+  exit 1
+fi
+assert_contains "$interactive_agy_transcript" 'Install Plan'
+assert_contains "$interactive_agy_transcript" 'Change Locations'
+assert_contains_literal "$interactive_agy_transcript" "Command directory [$interactive_agy_home/.local/bin]"
+assert_contains_literal "$interactive_agy_transcript" "Runtime install root [$interactive_agy_install_root]"
+assert_contains_literal "$interactive_agy_transcript" "Antigravity home [$BEAM_AGY_HOME]"
+assert_contains "$interactive_agy_transcript" "Antigravity skills .*$interactive_agy_custom_home/.gemini/config/skills/lean-beam"
+assert_contains "$interactive_agy_transcript" \
+  "Antigravity MCP .*$(cd -P "$tmp_root" && pwd)/interactive-agy-sandbox/.gemini/config/mcp_config.json"
+assert_contains "$interactive_agy_transcript" 'cancelled before installation'
+assert_not_exists "$interactive_agy_custom_bin"
+assert_not_exists "$interactive_agy_custom_runtime"
+assert_not_exists "$interactive_agy_custom_home"
+remove_tmp_file "$interactive_agy_transcript"
+
+test_interactive_agent_setup() {
+  local agent_home="$tmp_root/selected-agents"
+  local transcript="$tmp_root/selected-agents-transcript"
+  local runtime="$tmp_root/selected-agents-runtime"
+  local cmd="$agent_home/.local/bin/lean-beam-mcp"
+  mkdir -p "$agent_home/.pi/agent"
+  if ! CODEX_HOME="$agent_home/.codex" PI_CODING_AGENT_DIR="$agent_home/.pi/agent" \
+      OPENCODE_CONFIG_DIR="$agent_home/opencode" VIBE_HOME="$agent_home/.vibe" \
+      BEAM_TEST_MCP_STUB_LOG="$interactive_mcp_stub_log" PATH="$interactive_mcp_stub_bin:$PATH" \
+      beam_install_run_interactive_from_source "$transcript" "$agent_home" "$runtime" \
+        $'codex,pi,opencode,vibe\ny\n' --toolchain "$toolchain"; then
+    cat "$transcript" >&2
+    return 1
+  fi
+  assert_contains_literal "$transcript" 'Codex (detected)'
+  assert_contains_literal "$transcript" 'Pi Agent (detected) (skill only)'
+  assert_contains "$transcript" 'Codex .*Lean skill installed, MCP: registered this run'
+  assert_contains "$transcript" 'Pi Agent .*Lean skill installed'
+  assert_not_contains "$transcript" 'Pi Agent .*MCP:'
+  assert_contains "$transcript" 'Manual Step Required: OpenCode MCP'
+  assert_contains "$transcript" 'Manual Step Required: Mistral Vibe MCP'
+  assert_contains_literal "$interactive_mcp_stub_log" "codex|mcp|add|lean-beam|--|$cmd|CODEX_HOME=$agent_home/.codex"
+  assert_file "$agent_home/.codex/skills/lean-beam/SKILL.md"
+  assert_file "$agent_home/.pi/agent/skills/lean-beam/SKILL.md"
+  assert_file "$agent_home/opencode/skills/lean-beam/SKILL.md"
+  assert_file "$agent_home/.vibe/skills/lean-beam/SKILL.md"
+  assert_not_exists "$agent_home/opencode/opencode.json"
+  assert_not_exists "$agent_home/.vibe/config.toml"
+  remove_tmp_file "$transcript"
+}
+
+run_step "interactive agent skill and MCP setup" test_interactive_agent_setup
+
+printf '[%s] installer admission and interactive plans finished in %ss\n' \
+  "$BEAM_TEST_SUITE" "$(( $(date +%s) - install_admission_start ))"
+
+run_step "install one explicitly selected runtime" run_install_from_source --toolchain "$toolchain"
 expected_source_commit="$(git -C "$source_checkout" rev-parse HEAD 2>/dev/null || true)"
-install_layout_json="$(cd "$source_checkout" && ./.lake/build/bin/beam-cli install-layout)"
+install_layout_json="$(cd "$source_checkout" && ./.lake/build/bin/beam-install-runtime layout)"
+run_step "installer client adapter regressions" python3 tests/test-install-client-adapters.py \
+  "$source_checkout/.lake/build/bin/beam-install-runtime"
 
 installed_lean_beam="$HOME/.local/bin/lean-beam"
 installed_helper="$HOME/.local/bin/lean-beam-search"
@@ -782,90 +1165,53 @@ installed_payload_id="$(basename "$installed_version_root")"
 assert_file "$installed_runtime_root/manifest.json"
 BEAM_INSTALL_LAYOUT_JSON="$install_layout_json" assert_manifest_metadata "$installed_runtime_root/manifest.json" "$installed_payload_id" "$expected_source_commit" "$toolchain"
 installed_lean_beam_version="$("$installed_lean_beam" --version)"
-assert_output_contains "installed lean-beam --version" "$installed_lean_beam_version" "lean-beam 0.2.0-beta"
+if [ "${installed_lean_beam_version%%$'\n'*}" != "lean-beam 0.2.0" ]; then
+  echo "expected installed lean-beam version 0.2.0" >&2
+  exit 1
+fi
 assert_output_contains "installed lean-beam --version" "$installed_lean_beam_version" "wrapper: $installed_version_root/bin/lean-beam"
 assert_output_contains "installed lean-beam --version" "$installed_lean_beam_version" "beam home: $installed_version_root"
 assert_output_contains "installed lean-beam --version" "$installed_lean_beam_version" "beam cli: $installed_version_root/libexec/beam-cli"
 assert_output_contains "installed lean-beam --version" "$installed_lean_beam_version" "runtime payload: $installed_payload_id"
 assert_output_contains "installed lean-beam --version" "$installed_lean_beam_version" "manifest: $installed_version_root/manifest.json"
-assert_output_contains "installed lean-beam --version" "$installed_lean_beam_version" "runtime current: true"
 if [ -n "$expected_source_commit" ]; then
   assert_output_contains "installed lean-beam --version" "$installed_lean_beam_version" "source commit: $expected_source_commit"
 fi
 installed_mcp_version="$("$installed_mcp" --version)"
-assert_output_contains "installed lean-beam-mcp --version" "$installed_mcp_version" "lean-beam-mcp 0.2.0-beta"
+if [ "${installed_mcp_version%%$'\n'*}" != "lean-beam-mcp 0.2.0" ]; then
+  echo "expected installed lean-beam-mcp version 0.2.0" >&2
+  exit 1
+fi
 assert_output_contains "installed lean-beam-mcp --version" "$installed_mcp_version" "mcp protocol: 2026-07-28"
 assert_output_contains "installed lean-beam-mcp --version" "$installed_mcp_version" "wrapper: $installed_version_root/bin/lean-beam-mcp"
 assert_output_contains "installed lean-beam-mcp --version" "$installed_mcp_version" "server binary: $installed_version_root/libexec/lean-beam-mcp"
 assert_output_contains "installed lean-beam-mcp --version" "$installed_mcp_version" "beam cli: $installed_version_root/libexec/beam-cli"
 assert_output_contains "installed lean-beam-mcp --version" "$installed_mcp_version" "runtime payload: $installed_payload_id"
 assert_output_contains "installed lean-beam-mcp --version" "$installed_mcp_version" "manifest: $installed_version_root/manifest.json"
-assert_output_contains "installed lean-beam-mcp --version" "$installed_mcp_version" "runtime current: true"
 if [ -n "$expected_source_commit" ]; then
   assert_output_contains "installed lean-beam-mcp --version" "$installed_mcp_version" "source commit: $expected_source_commit"
 fi
 
-git -C "$source_checkout" init -q
-git -C "$source_checkout" config user.name "Beam Install Test"
-git -C "$source_checkout" config user.email "beam-install-test@example.invalid"
-git -C "$source_checkout" commit --allow-empty --no-gpg-sign -q -m "test source provenance refresh"
-expected_source_commit="$(git -C "$source_checkout" rev-parse HEAD)"
-stale_source_commit="0000000000000000000000000000000000000000"
-python3 - "$installed_version_root/manifest.json" "$stale_source_commit" <<'PY'
-import json
-import sys
-
-path, stale_source_commit = sys.argv[1:]
-with open(path, encoding="utf-8") as stream:
-    manifest = json.load(stream)
-manifest["sourceCommit"] = stale_source_commit
-with open(path, "w", encoding="utf-8") as stream:
-    json.dump(manifest, stream)
-    stream.write("\n")
-PY
-run_step "refresh reused runtime provenance" run_install_from_source --toolchain "$toolchain"
+immutable_manifest="$tmp_root/immutable-manifest.json"
+cp "$installed_version_root/manifest.json" "$immutable_manifest"
+run_step "reuse complete immutable installation" run_install_from_source --toolchain "$toolchain"
+cmp "$immutable_manifest" "$installed_version_root/manifest.json"
+remove_tmp_file "$immutable_manifest"
 assert_symlink_target "$installed_runtime_root" "$installed_version_root"
 assert_version_count "$BEAM_INSTALL_ROOT/versions" 1
-BEAM_INSTALL_LAYOUT_JSON="$install_layout_json" assert_manifest_metadata \
-  "$installed_runtime_root/manifest.json" "$installed_payload_id" "$expected_source_commit" "$toolchain"
-refreshed_mcp_version="$("$installed_mcp" --version)"
-if [ -n "$expected_source_commit" ]; then
-  assert_output_contains "refreshed lean-beam-mcp --version" "$refreshed_mcp_version" \
-    "source commit: $expected_source_commit"
-fi
-assert_output_not_contains "refreshed lean-beam-mcp --version" "$refreshed_mcp_version" \
-  "source commit: $stale_source_commit"
 
-cleared_source_manifest="$tmp_root/runtime-reuse-cleared-source-manifest.json"
-"$installed_version_root/libexec/beam-cli" install-manifest-with-source-commit \
-  "$installed_version_root/manifest.json" - >"$cleared_source_manifest"
-python3 - "$installed_version_root/manifest.json" "$cleared_source_manifest" <<'PY'
-import json
-import sys
-
-installed_path, cleared_path = sys.argv[1:]
-with open(installed_path, encoding="utf-8") as stream:
-    expected = json.load(stream)
-with open(cleared_path, encoding="utf-8") as stream:
-    actual = json.load(stream)
-expected["sourceCommit"] = None
-if actual != expected:
-    raise SystemExit(f"clearing sourceCommit changed other manifest data: {actual}")
-PY
-remove_tmp_file "$cleared_source_manifest"
-
-reuse_guard_backup="$tmp_root/runtime-reuse-Beam.lean"
+reuse_guard_backup="$tmp_root/runtime-reuse-LICENSE"
 reuse_guard_err="$tmp_root/runtime-reuse.err"
-cp "$installed_version_root/Beam.lean" "$reuse_guard_backup"
-printf '\n-- corrupt installed runtime reuse fixture\n' >>"$installed_version_root/Beam.lean"
+cp "$installed_version_root/LICENSE" "$reuse_guard_backup"
+printf '\n-- corrupt installed runtime reuse fixture\n' >>"$installed_version_root/LICENSE"
 if run_install_from_source --toolchain "$toolchain" 2>"$reuse_guard_err"; then
-  mv "$reuse_guard_backup" "$installed_version_root/Beam.lean"
+  mv "$reuse_guard_backup" "$installed_version_root/LICENSE"
   echo "expected reinstall to reject a corrupted content-addressed runtime" >&2
   exit 1
 fi
-mv "$reuse_guard_backup" "$installed_version_root/Beam.lean"
+mv "$reuse_guard_backup" "$installed_version_root/LICENSE"
 assert_contains_literal "$reuse_guard_err" \
-  'refusing to reuse installed Beam runtime whose contents do not match its payload hash'
+  'installation files differ from the published inventory'
 assert_symlink_target "$installed_runtime_root" "$installed_version_root"
 assert_version_count "$BEAM_INSTALL_ROOT/versions" 1
 assert_not_exists "$BEAM_INSTALL_ROOT/.install-lock"
@@ -897,12 +1243,6 @@ path = sys.argv[1]
 with open(path, encoding="utf-8") as stream:
     manifest = json.load(stream)
 manifest["schemaVersion"] = 2
-manifest["toolchains"] = manifest.pop("createdWithToolchains")
-# Recreate the final layout that Beam actually emitted under schema 2.
-artifacts = manifest["artifacts"]
-artifacts["rootFiles"].insert(2, "lakefile.toml")
-artifacts["runtimePaths"].append(".lake/packages")
-artifacts["sourceHashInputs"] = artifacts["rootFiles"] + ["Beam/**"]
 with open(path, "w", encoding="utf-8") as stream:
     json.dump(manifest, stream)
     stream.write("\n")
@@ -914,7 +1254,7 @@ if run_install_from_source --toolchain "$toolchain" 2>"$reuse_legacy_manifest_er
 fi
 mv "$reuse_legacy_manifest_backup" "$installed_version_root/manifest.json"
 assert_contains_literal "$reuse_legacy_manifest_err" \
-  'refusing to reuse legacy Beam install manifest schemaVersion 2'
+  'unsupported install manifest schemaVersion 2'
 assert_symlink_target "$installed_runtime_root" "$installed_version_root"
 assert_version_count "$BEAM_INSTALL_ROOT/versions" 1
 assert_not_exists "$BEAM_INSTALL_ROOT/.install-lock"
@@ -952,31 +1292,25 @@ assert_not_exists "$CODEX_HOME"
 assert_not_exists "$CLAUDE_HOME"
 assert_not_exists "$PI_CODING_AGENT_DIR"
 assert_not_exists "$OPENCODE_CONFIG_DIR"
-assert_bundle_layout "$BEAM_INSTALL_ROOT/state/install-bundles" "$toolchain"
+assert_no_construction_state "$BEAM_INSTALL_ROOT"
 
-blocked_bundle_root="$tmp_root/blocked-bundles"
-BEAM_HOME="$installed_runtime_root" BEAM_INSTALL_BUNDLE_DIR="$blocked_bundle_root" \
-  "$installed_runtime_root/libexec/beam-cli" bundle-install "$toolchain" > /dev/null
-blocked_bundle_metadata="$(find "$blocked_bundle_root" -name metadata.json | sort | head -n 1)"
-if [ -z "$blocked_bundle_metadata" ]; then
-  echo "expected blocked bundle setup to create metadata" >&2
+# Construction builds every target from scratch inside its own staging tree. It refuses to reuse
+# or remove a construction directory it did not create.
+blocked_staging="$tmp_root/blocked-staging"
+mkdir -p "$blocked_staging/.construction"
+printf 'sentinel\n' >"$blocked_staging/.construction/user-file.txt"
+blocked_construction_err="$(mktemp "$tmp_root/construction-existing-XXXXXX")"
+frontend_sdk="$(elan run "$toolchain" lean --print-prefix)"
+if "$source_checkout/.lake/build/bin/beam-install-runtime" construct "$source_checkout" \
+    "$frontend_sdk" "$blocked_staging" "${expected_source_commit:--}" "$toolchain" \
+    > /dev/null 2>"$blocked_construction_err"; then
+  echo "expected construction to reject an existing construction directory" >&2
   exit 1
 fi
-blocked_bundle_workspace="$(dirname "$blocked_bundle_metadata")/workspace"
-printf 'sentinel\n' >"$blocked_bundle_workspace/user-file.txt"
-remove_tmp_file "$blocked_bundle_workspace/.lean-beam-bundle-workspace"
-remove_tmp_file "$blocked_bundle_workspace/.lake/build/lib/$beam_lsp_plugin_shared_lib"
-blocked_bundle_err="$(mktemp "$tmp_root/bundle-unmarked-workspace-XXXXXX")"
-if BEAM_HOME="$installed_runtime_root" BEAM_INSTALL_BUNDLE_DIR="$blocked_bundle_root" \
-  "$installed_runtime_root/libexec/beam-cli" bundle-install "$toolchain" > /dev/null 2>"$blocked_bundle_err"; then
-  echo "expected bundle rebuild to fail for an unmarked existing workspace" >&2
-  cat "$blocked_bundle_err" >&2
-  remove_tmp_file "$blocked_bundle_err"
-  exit 1
-fi
-assert_contains "$blocked_bundle_err" 'refusing to remove unmarked existing bundle workspace'
-remove_tmp_file "$blocked_bundle_err"
-assert_file "$blocked_bundle_workspace/user-file.txt"
+assert_contains "$blocked_construction_err" 'refusing to reuse an existing construction directory'
+remove_tmp_file "$blocked_construction_err"
+assert_file "$blocked_staging/.construction/user-file.txt"
+assert_not_exists "$blocked_staging/manifest.json"
 
 run_custom_toolchain_install_test() (
   set -e
@@ -1011,7 +1345,6 @@ run_custom_toolchain_install_test() (
   custom_installed_lean_beam="$custom_install_home/.local/bin/lean-beam"
   custom_installed_runtime_root="$custom_install_root/current"
   assert_runtime_layout "$custom_installed_runtime_root"
-  assert_contains_literal "$custom_installed_runtime_root/custom-lean-toolchains" "$custom_toolchain"
   assert_version_count "$custom_install_root/versions" 1
   custom_installed_version_root="$(beam_test_realpath "$custom_installed_runtime_root")"
   custom_installed_payload_id="$(basename "$custom_installed_version_root")"
@@ -1020,18 +1353,15 @@ run_custom_toolchain_install_test() (
     "$custom_installed_payload_id" \
     "$expected_source_commit" \
     "$custom_toolchain"
-  assert_bundle_layout "$custom_install_root/state/install-bundles" "$custom_toolchain"
+  assert_no_construction_state "$custom_install_root"
 
   custom_project_root="$tmp_root/custom-project"
   rsync -a --exclude='.beam/' tests/save_olean_project/ "$custom_project_root"/
   printf '%s\n' "$custom_toolchain" > "$custom_project_root/lean-toolchain"
   custom_doctor_out="$(ELAN_HOME="$custom_elan_home" "$custom_installed_lean_beam" --root "$custom_project_root" doctor)"
-  assert_doctor_contains "custom toolchain" "$custom_doctor_out" 'project toolchain admission: custom'
-  assert_doctor_contains "custom toolchain" "$custom_doctor_out" 'project toolchain validated: false'
-  assert_doctor_contains "custom toolchain" "$custom_doctor_out" 'project toolchain release line: (not applicable)'
-  assert_doctor_contains "custom toolchain" "$custom_doctor_out" 'project toolchain accepted: true'
-  assert_doctor_contains "custom toolchain" "$custom_doctor_out" 'bundle source: installed'
-  assert_doctor_contains "custom toolchain" "$custom_doctor_out" 'bundle toolchain fingerprint: '
+  assert_doctor_contains "custom toolchain" "$custom_doctor_out" "project target: $custom_toolchain"
+  assert_doctor_contains "custom toolchain" "$custom_doctor_out" 'target membership: present'
+  assert_doctor_contains "custom toolchain" "$custom_doctor_out" "installation root: $custom_installed_version_root"
   custom_owner_err="$custom_project_root/custom-owner.err"
   ELAN_HOME="$custom_elan_home" "$custom_installed_lean_beam" --root "$custom_project_root" serve \
     > /dev/null 2>"$custom_owner_err" &
@@ -1047,7 +1377,7 @@ run_custom_toolchain_install_test() (
 run_step "install custom toolchain runtime" run_custom_toolchain_install_test
 
 release_pre_all_validated_disk() {
-  remove_tmp_tree "$blocked_bundle_root"
+  remove_tmp_tree "$blocked_staging"
   remove_tmp_tree "$tmp_root/custom-elan"
   remove_tmp_tree "$tmp_root/custom-home"
   remove_tmp_tree "$tmp_root/custom-install-root"
@@ -1056,58 +1386,41 @@ release_pre_all_validated_disk() {
 
 run_step "release install temp trees before all-validated" release_pre_all_validated_disk
 
-run_step "prebuild all validated bundles" run_install_from_source --all-validated
+run_step "install all validated targets" run_install_from_source --all-validated
 
-assert_version_count "$BEAM_INSTALL_ROOT/versions" 1
-BEAM_INSTALL_LAYOUT_JSON="$install_layout_json" assert_manifest_metadata "$installed_runtime_root/manifest.json" "$installed_payload_id" "$expected_source_commit" "$toolchain"
-assert_bundle_layout "$BEAM_INSTALL_ROOT/state/install-bundles" ${validated_toolchains[@]+"${validated_toolchains[@]}"}
-
-rocq_no_target_err="$(mktemp "$tmp_root/rocq-skill-no-target-XXXXXX")"
-if (
+run_construction_native_test() (
   cd "$source_checkout"
-  bash scripts/install-beam.sh --dont-ask --rocq-skill > /dev/null 2>"$rocq_no_target_err"
-); then
-  echo "expected --rocq-skill without an agent target to fail" >&2
-  remove_tmp_file "$rocq_no_target_err"
+  ELAN_HOME="$HOME/.elan" python3 tests/test-installation-construction-native.py
+)
+
+run_step "two-target construction, reuse, and failure fences" run_construction_native_test
+
+assert_version_count "$BEAM_INSTALL_ROOT/versions" 2
+all_targets_root="$(beam_test_realpath "$installed_runtime_root")"
+all_targets_payload="$(basename "$all_targets_root")"
+if [ "$all_targets_root" = "$installed_version_root" ]; then
+  echo "expected a changed target set to publish another generation" >&2
   exit 1
 fi
-assert_contains "$rocq_no_target_err" "rocq-skill requires"
-remove_tmp_file "$rocq_no_target_err"
+BEAM_INSTALL_LAYOUT_JSON="$install_layout_json" assert_manifest_metadata "$installed_runtime_root/manifest.json" "$all_targets_payload" "$expected_source_commit" ${validated_toolchains[@]+"${validated_toolchains[@]}"}
+assert_no_construction_state "$BEAM_INSTALL_ROOT"
+
 assert_not_exists "$CODEX_HOME"
 assert_not_exists "$CLAUDE_HOME"
 assert_not_exists "$PI_CODING_AGENT_DIR"
 assert_not_exists "$OPENCODE_CONFIG_DIR"
 assert_not_exists "$VIBE_HOME"
+assert_not_exists "$BEAM_AGY_HOME"
 
 run_step "install Lean skills" run_install_from_source --toolchain "$toolchain" --all-skills
 
-for skills_home in "$CODEX_HOME/skills" "$CLAUDE_HOME/skills" "$PI_CODING_AGENT_DIR/skills" "$OPENCODE_CONFIG_DIR/skills" "$VIBE_HOME/skills"; do
+for skills_home in "$CODEX_HOME/skills" "$CLAUDE_HOME/skills" "$PI_CODING_AGENT_DIR/skills" "$OPENCODE_CONFIG_DIR/skills" "$VIBE_HOME/skills" "$BEAM_AGY_HOME/.gemini/config/skills"; do
   assert_file "$skills_home/lean-beam/SKILL.md"
   assert_file "$skills_home/lean-beam/.lean-beam-skill"
   assert_not_exists "$skills_home/rocq-beam"
 done
-assert_version_count "$BEAM_INSTALL_ROOT/versions" 1
+assert_version_count "$BEAM_INSTALL_ROOT/versions" 2
 BEAM_INSTALL_LAYOUT_JSON="$install_layout_json" assert_manifest_metadata "$installed_runtime_root/manifest.json" "$installed_payload_id" "$expected_source_commit" "$toolchain"
-
-run_step "install optional Rocq skills" run_install_from_source --toolchain "$toolchain" --all-skills --rocq-skill
-
-for skills_home in "$CODEX_HOME/skills" "$CLAUDE_HOME/skills" "$PI_CODING_AGENT_DIR/skills" "$OPENCODE_CONFIG_DIR/skills" "$VIBE_HOME/skills"; do
-  assert_file "$skills_home/lean-beam/SKILL.md"
-  assert_file "$skills_home/lean-beam/.lean-beam-skill"
-  assert_file "$skills_home/rocq-beam/SKILL.md"
-  assert_file "$skills_home/rocq-beam/.lean-beam-skill"
-done
-assert_version_count "$BEAM_INSTALL_ROOT/versions" 1
-BEAM_INSTALL_LAYOUT_JSON="$install_layout_json" assert_manifest_metadata "$installed_runtime_root/manifest.json" "$installed_payload_id" "$expected_source_commit" "$toolchain"
-
-codex_only_home="$tmp_root/codex-only-codex"
-claude_only_home="$tmp_root/codex-only-claude"
-run_step "install optional Rocq skill for Codex only" \
-  env CODEX_HOME="$codex_only_home" CLAUDE_HOME="$claude_only_home" \
-  bash "$source_checkout/scripts/install-beam.sh" --dont-ask --toolchain "$toolchain" --codex --rocq-skill
-assert_file "$codex_only_home/skills/lean-beam/SKILL.md"
-assert_file "$codex_only_home/skills/rocq-beam/SKILL.md"
-assert_not_exists "$claude_only_home"
 
 mcp_stub_bin="$tmp_root/mcp-stubs"
 mcp_stub_log="$tmp_root/mcp-stubs.log"
@@ -1129,16 +1442,39 @@ server = config["mcp_servers"]["lean-beam"]
 if server.get("supports_parallel_tool_calls") is not True:
     raise SystemExit(f"Codex lean-beam server does not enable parallel tool calls: {server}")
 PY
-assert_contains_literal "$mcp_stub_log" "claude|mcp|remove|--scope|user|lean-beam"
+assert_not_contains "$mcp_stub_log" "claude|mcp|remove"
 assert_contains_literal "$mcp_stub_log" "claude|mcp|add|--scope|user|lean-beam|--|$installed_mcp"
 assert_not_exists "$OPENCODE_CONFIG_DIR/opencode.json"
-assert_file "$VIBE_HOME/config.toml"
-assert_contains_literal "$VIBE_HOME/config.toml" '[[mcp_servers]]'
-assert_contains_literal "$VIBE_HOME/config.toml" 'name = "lean-beam"'
-assert_contains_literal "$VIBE_HOME/config.toml" 'transport = "stdio"'
-assert_contains_literal "$VIBE_HOME/config.toml" "command = \"$installed_mcp\""
-assert_contains_literal "$VIBE_HOME/config.toml" 'args = []'
-assert_contains_literal "$VIBE_HOME/config.toml" 'tool_timeout_sec = 600'
+assert_not_exists "$VIBE_HOME/config.toml"
+assert_agy_mcp_entry() {
+  local config_path="$1"
+  local expected_command="$2"
+  local expected_toolset="${3:-full}"
+  assert_file "$config_path"
+  python3 - "$config_path" "$expected_command" "$expected_toolset" <<'PY'
+import json, sys
+config = json.loads(open(sys.argv[1], encoding="utf-8").read())
+expected = {"command": sys.argv[2], "disabled": False}
+if sys.argv[3] == "core":
+    expected["args"] = ["--toolset", "core"]
+assert config["mcpServers"]["lean-beam"] == expected, config
+PY
+}
+
+assert_not_contains "$mcp_stub_log" "agy must not be invoked"
+assert_agy_mcp_entry "$BEAM_AGY_HOME/.gemini/config/mcp_config.json" "$installed_mcp"
+
+run_step "inspect installed client configuration" \
+  python3 tests/test-client-doctor-installed.py "$installed_lean_beam" "$tmp_root"
+
+xdg_config_home="$tmp_root/xdg-config"
+run_step "install OpenCode skill with XDG default" env -u OPENCODE_CONFIG_DIR \
+  XDG_CONFIG_HOME="$xdg_config_home" \
+  bash "$source_checkout/scripts/install-beam.sh" --dont-ask --toolchain "$toolchain" --opencode
+assert_file "$xdg_config_home/opencode/skills/lean-beam/SKILL.md"
+run_step "inspect installed XDG client configuration" env -u OPENCODE_CONFIG_DIR \
+  XDG_CONFIG_HOME="$xdg_config_home" \
+  python3 tests/test-client-doctor-installed.py "$installed_lean_beam" "$tmp_root"
 
 custom_codex_home="$tmp_root/codex-sandbox"
 custom_codex_mcp_stub_log="$tmp_root/mcp-stubs-custom-codex.log"
@@ -1170,6 +1506,8 @@ assert_contains "$symlink_codex_err" "refusing to edit symlinked Codex MCP confi
 assert_contains_literal "$symlink_codex_target" 'sentinel = "preserve"'
 assert_not_exists "$symlink_codex_stub_log"
 
+claude_default_snapshot="$tmp_root/claude-default-before-custom.json"
+cp -p "$HOME/.claude.json" "$claude_default_snapshot"
 custom_claude_config_home="$tmp_root/claude-sandbox"
 custom_claude_config="$custom_claude_config_home/.claude.json"
 custom_mcp_stub_log="$tmp_root/mcp-stubs-custom-claude.log"
@@ -1180,96 +1518,41 @@ if [ ! -d "$custom_claude_config_home" ]; then
   echo "expected installer to create custom Claude MCP config home" >&2
   exit 1
 fi
-assert_contains_literal "$custom_mcp_stub_log" \
-  "claude|mcp|remove|--scope|user|lean-beam|HOME=$custom_claude_config_home"
+assert_not_contains "$custom_mcp_stub_log" "claude|mcp|remove"
 assert_contains_literal "$custom_mcp_stub_log" \
   "claude|mcp|add|--scope|user|lean-beam|--|$installed_mcp|HOME=$custom_claude_config_home"
-assert_not_exists "$HOME/.claude.json"
-
-custom_vibe_home="$tmp_root/vibe-sandbox"
-mkdir -p "$custom_vibe_home"
-cat >"$custom_vibe_home/config.toml" <<'EOF'
-model = "devstral-medium-latest"
-
-[[mcp_servers]]
-name = "other-server"
-transport = "stdio"
-command = "other-mcp"
-args = ["--flag"]
-tool_timeout_sec = 600
-EOF
-run_step "register Mistral Vibe MCP with custom home" \
-  bash "$source_checkout/scripts/install-beam.sh" --dont-ask --toolchain "$toolchain" \
-    --vibe-mcp --vibe-home "$custom_vibe_home"
-sed -i.bak \
-  -e 's/^\[\[mcp_servers\]\]$/[[mcp_servers]] # existing table/' \
-  -e 's/^name = "lean-beam"$/name = "lean-beam" # existing server/' \
-  "$custom_vibe_home/config.toml"
-remove_tmp_file "$custom_vibe_home/config.toml.bak"
-run_step "re-register Mistral Vibe MCP without duplicating the entry" \
-  bash "$source_checkout/scripts/install-beam.sh" --dont-ask --toolchain "$toolchain" \
-    --vibe-mcp --vibe-home "$custom_vibe_home"
-assert_contains_literal "$custom_vibe_home/config.toml" 'model = "devstral-medium-latest"'
-assert_contains_literal "$custom_vibe_home/config.toml" 'name = "other-server"'
-assert_contains_literal "$custom_vibe_home/config.toml" 'name = "lean-beam"'
-assert_contains_literal "$custom_vibe_home/config.toml" "command = \"$installed_mcp\""
-if [ "$(grep -c 'name = "lean-beam"' "$custom_vibe_home/config.toml")" -ne 1 ]; then
-  echo "expected exactly one lean-beam entry in the Mistral Vibe config" >&2
-  cat "$custom_vibe_home/config.toml" >&2
-  exit 1
-fi
-
-default_vibe_home="$tmp_root/vibe-default-config"
-mkdir -p "$default_vibe_home"
-cat >"$default_vibe_home/config.toml" <<'EOF'
-api_timeout = 720.0
-tool_paths = []
-mcp_servers = []
-enabled_tools = []
-
-[tools.write_file]
-permission = "ask"
-EOF
-run_step "register Mistral Vibe MCP over default empty mcp_servers assignment" \
-  bash "$source_checkout/scripts/install-beam.sh" --dont-ask --toolchain "$toolchain" \
-    --vibe-mcp --vibe-home "$default_vibe_home"
-if grep -Fq 'mcp_servers = []' "$default_vibe_home/config.toml"; then
-  echo "expected installer to drop the default empty mcp_servers assignment" >&2
-  cat "$default_vibe_home/config.toml" >&2
-  exit 1
-fi
-assert_contains_literal "$default_vibe_home/config.toml" 'api_timeout = 720.0'
-assert_contains_literal "$default_vibe_home/config.toml" '[tools.write_file]'
-assert_contains_literal "$default_vibe_home/config.toml" 'name = "lean-beam"'
-python3 - "$default_vibe_home/config.toml" <<'PY'
+assert_file "$custom_claude_config"
+python3 - "$HOME/.claude.json" "$claude_default_snapshot" <<'PY_CLAUDE'
+from pathlib import Path
 import sys
-import tomllib
+original, snapshot = map(Path, sys.argv[1:])
+assert original.read_bytes() == snapshot.read_bytes(), "custom Claude registration changed default config"
+assert original.stat().st_mtime_ns == snapshot.stat().st_mtime_ns, "custom Claude registration rewrote default config"
+assert original.stat().st_mode == snapshot.stat().st_mode, "custom Claude registration changed default permissions"
+PY_CLAUDE
 
-with open(sys.argv[1], "rb") as f:
-    config = tomllib.load(f)
-servers = config["mcp_servers"]
-assert len(servers) == 1, servers
-assert servers[0]["name"] == "lean-beam", servers
-PY
+vibe_mcp_transcript="$tmp_root/vibe-mcp-manual-transcript"
+run_step "show Mistral Vibe MCP setup" \
+  bash "$source_checkout/scripts/install-beam.sh" --dont-ask --toolchain "$toolchain" --vibe-mcp \
+    >"$vibe_mcp_transcript" 2>&1
+assert_contains "$vibe_mcp_transcript" 'Manual Step Required: Mistral Vibe MCP'
+assert_contains_literal "$vibe_mcp_transcript" '[[mcp_servers]]'
+assert_contains_literal "$vibe_mcp_transcript" 'name = "lean-beam"'
+assert_contains_literal "$vibe_mcp_transcript" "command = [\"$installed_mcp\"]"
+assert_contains_literal "$vibe_mcp_transcript" 'args = []'
+assert_not_exists "$VIBE_HOME/config.toml"
+remove_tmp_file "$vibe_mcp_transcript"
 
-inline_vibe_home="$tmp_root/vibe-inline-config"
-mkdir -p "$inline_vibe_home"
-cat >"$inline_vibe_home/config.toml" <<'EOF'
-mcp_servers = [{ name = "other-server", transport = "stdio", command = "other-mcp" }]
-EOF
-inline_vibe_err="$(mktemp "$tmp_root/vibe-inline-config-XXXXXX")"
-if (
-  cd "$source_checkout"
-  bash scripts/install-beam.sh --dont-ask --vibe-mcp \
-    --vibe-home "$inline_vibe_home" > /dev/null 2>"$inline_vibe_err"
-); then
-  echo "expected --vibe-mcp to refuse inline mcp_servers entries" >&2
-  remove_tmp_file "$inline_vibe_err"
+relative_agy_home_err="$(mktemp "$tmp_root/agy-relative-home-XXXXXX")"
+if beam_install_run_with_mcp_stubs "$mcp_stub_bin" "$tmp_root/mcp-stubs-relative-agy.log" \
+    --toolchain "$toolchain" --agy-mcp --agy-home relative-agy-home \
+    2>"$relative_agy_home_err"; then
+  echo "expected --agy-home to reject relative paths" >&2
+  remove_tmp_file "$relative_agy_home_err"
   exit 1
 fi
-assert_contains "$inline_vibe_err" "inline mcp_servers entries"
-assert_contains_literal "$inline_vibe_home/config.toml" 'name = "other-server"'
-remove_tmp_file "$inline_vibe_err"
+assert_contains "$relative_agy_home_err" "Antigravity home must be an absolute path"
+remove_tmp_file "$relative_agy_home_err"
 
 opencode_mcp_transcript="$tmp_root/opencode-mcp-manual-transcript"
 preseed_elan_home "$HOME/.elan" "$toolchain"
@@ -1283,6 +1566,66 @@ assert_contains_literal "$opencode_mcp_transcript" 'type               local'
 assert_contains_literal "$opencode_mcp_transcript" "command            $installed_mcp"
 assert_not_exists "$OPENCODE_CONFIG_DIR/opencode.json"
 remove_tmp_file "$opencode_mcp_transcript"
+
+core_codex_home="$tmp_root/codex-core-sandbox"
+core_codex_stub_log="$tmp_root/mcp-stubs-core-codex.log"
+run_step "register Codex MCP with --mcp-toolset core" \
+  beam_install_run_with_mcp_stubs "$mcp_stub_bin" "$core_codex_stub_log" \
+    --toolchain "$toolchain" --codex-mcp --mcp-toolset core --codex-home "$core_codex_home"
+assert_contains_literal "$core_codex_stub_log" \
+  "codex|mcp|add|lean-beam|--|$installed_mcp|--toolset|core|CODEX_HOME=$core_codex_home"
+assert_contains_literal "$core_codex_home/config.toml" 'args = ["--toolset", "core"]'
+assert_contains_literal "$core_codex_home/config.toml" 'supports_parallel_tool_calls = true'
+
+core_claude_home="$tmp_root/claude-core-sandbox"
+core_claude_config="$core_claude_home/.claude.json"
+core_claude_stub_log="$tmp_root/mcp-stubs-core-claude.log"
+run_step "register Claude MCP with --mcp-toolset core" \
+  beam_install_run_with_mcp_stubs "$mcp_stub_bin" "$core_claude_stub_log" \
+    --toolchain "$toolchain" --claude-mcp --mcp-toolset core --claude-mcp-config "$core_claude_config"
+assert_contains_literal "$core_claude_stub_log" \
+  "claude|mcp|add|--scope|user|lean-beam|--|$installed_mcp|--toolset|core|HOME=$core_claude_home"
+assert_contains_literal "$core_claude_config" '"args": ["--toolset", "core"]'
+
+core_vibe_transcript="$tmp_root/vibe-mcp-core-transcript"
+run_step "show Mistral Vibe MCP setup with --mcp-toolset core" \
+  bash "$source_checkout/scripts/install-beam.sh" --dont-ask --toolchain "$toolchain" \
+    --vibe-mcp --mcp-toolset core >"$core_vibe_transcript" 2>&1
+assert_contains_literal "$core_vibe_transcript" 'args = ["--toolset", "core"]'
+assert_not_exists "$VIBE_HOME/config.toml"
+remove_tmp_file "$core_vibe_transcript"
+
+core_agy_home="$tmp_root/agy-core-sandbox"
+core_agy_stub_log="$tmp_root/mcp-stubs-core-agy.log"
+run_step "register Antigravity MCP with custom home and --mcp-toolset core" \
+  beam_install_run_with_mcp_stubs "$mcp_stub_bin" "$core_agy_stub_log" \
+    --toolchain "$toolchain" --agy-mcp --mcp-toolset core --agy-home "$core_agy_home" <&-
+assert_not_exists "$core_agy_stub_log"
+assert_agy_mcp_entry "$core_agy_home/.gemini/config/mcp_config.json" "$installed_mcp" core
+run_step "switch Antigravity MCP back to --mcp-toolset full" \
+  beam_install_run_with_mcp_stubs "$mcp_stub_bin" "$core_agy_stub_log" \
+    --toolchain "$toolchain" --agy-mcp --mcp-toolset full --agy-home "$core_agy_home" <&-
+assert_not_exists "$core_agy_stub_log"
+assert_agy_mcp_entry "$core_agy_home/.gemini/config/mcp_config.json" "$installed_mcp" full
+
+core_opencode_transcript="$tmp_root/opencode-mcp-core-transcript"
+run_step "show OpenCode MCP setup with --mcp-toolset core" \
+  bash "$source_checkout/scripts/install-beam.sh" --dont-ask --toolchain "$toolchain" \
+    --opencode-mcp --mcp-toolset core >"$core_opencode_transcript" 2>&1
+assert_contains_literal "$core_opencode_transcript" "command            $installed_mcp --toolset core"
+remove_tmp_file "$core_opencode_transcript"
+
+invalid_toolset_err="$(mktemp "$tmp_root/invalid-mcp-toolset-XXXXXX")"
+if (
+  cd "$source_checkout"
+  bash scripts/install-beam.sh --dont-ask --codex-mcp --mcp-toolset bogus >/dev/null 2>"$invalid_toolset_err"
+); then
+  echo "expected invalid --mcp-toolset value to fail" >&2
+  remove_tmp_file "$invalid_toolset_err"
+  exit 1
+fi
+assert_contains "$invalid_toolset_err" "invalid value for --mcp-toolset: bogus"
+remove_tmp_file "$invalid_toolset_err"
 
 relative_codex_home_err="$(mktemp "$tmp_root/codex-mcp-relative-home-XXXXXX")"
 if (
@@ -1337,10 +1680,10 @@ fi
 assert_contains "$relative_opencode_config_dir_err" "OpenCode config dir must be an absolute path"
 remove_tmp_file "$relative_opencode_config_dir_err"
 
-relative_vibe_home_err="$(mktemp "$tmp_root/vibe-mcp-relative-home-XXXXXX")"
+relative_vibe_home_err="$(mktemp "$tmp_root/vibe-skill-relative-home-XXXXXX")"
 if (
   cd "$source_checkout"
-  bash scripts/install-beam.sh --dont-ask --vibe-mcp \
+  bash scripts/install-beam.sh --dont-ask --vibe \
     --vibe-home relative/.vibe > /dev/null 2>"$relative_vibe_home_err"
 ); then
   echo "expected --vibe-home to reject relative paths" >&2
@@ -1432,6 +1775,10 @@ remove_tmp_file "$blocked_skill_err"
 assert_file "$blocked_codex_home/skills/lean-beam/custom.txt"
 assert_not_exists "$blocked_codex_home/skills/rocq-beam"
 
+run_step "select complete installation for external project" run_install_from_source --all-validated
+assert_symlink_target "$installed_runtime_root" "$all_targets_root"
+assert_file "$installed_version_root/manifest.json"
+
 remove_tmp_tree "$source_checkout"
 
 project_root="$tmp_root/external-project"
@@ -1442,182 +1789,16 @@ if [ -z "$project_toolchain" ]; then
   exit 1
 fi
 
-validated_out="$("$installed_lean_beam" validated-toolchains)"
-if ! printf '%s\n' "$validated_out" | grep -qx "$toolchain"; then
-  echo "expected validated-toolchains to include the pinned repo toolchain" >&2
-  printf '%s\n' "$validated_out" >&2
-  exit 1
-fi
-
-compatible_lines_out="$("$installed_lean_beam" compatible-release-lines)"
-if ! printf '%s\n' "$compatible_lines_out" | grep -qx 'leanprover/lean4:v4.31'; then
-  echo "expected compatible-release-lines to include Lean 4.31" >&2
-  printf '%s\n' "$compatible_lines_out" >&2
-  exit 1
-fi
-
 doctor_out="$("$installed_lean_beam" --root "$project_root" doctor)"
-assert_doctor_contains "installed wrapper" "$doctor_out" 'project toolchain admission: validated'
-assert_doctor_contains "installed wrapper" "$doctor_out" 'project toolchain validated: true'
-assert_doctor_contains "installed wrapper" "$doctor_out" 'project toolchain release line: (not applicable)'
-assert_doctor_contains "installed wrapper" "$doctor_out" 'validated toolchains registry: '
-assert_doctor_contains "installed wrapper" "$doctor_out" 'compatible release lines registry: '
-assert_doctor_contains "installed wrapper" "$doctor_out" 'bundle source inputs: '
-assert_doctor_contains "installed wrapper" "$doctor_out" 'bundle key inputs: toolchain, toolchain fingerprint, platform, source hash'
-assert_doctor_contains "installed wrapper" "$doctor_out" 'bundle toolchain fingerprint: '
-assert_doctor_contains "installed wrapper" "$doctor_out" 'validated-lean-toolchains'
-assert_doctor_contains "installed wrapper" "$doctor_out" 'compatible-lean-release-lines'
-assert_doctor_contains "installed wrapper" "$doctor_out" 'custom-lean-toolchains'
+assert_doctor_contains "installed wrapper" "$doctor_out" "project target: $project_toolchain"
+assert_doctor_contains "installed wrapper" "$doctor_out" 'target membership: present'
+assert_doctor_contains "installed wrapper" "$doctor_out" "installation root: $all_targets_root"
 assert_doctor_not_contains "installed wrapper" "$doctor_out" '.lake/packages'
-assert_doctor_contains "installed wrapper" "$doctor_out" 'bundle source: installed'
-assert_doctor_contains "installed wrapper" "$doctor_out" 'bundle ready: true'
-
-mcp_config_json="$(BEAM_HOME="$installed_runtime_root" "$installed_runtime_root/libexec/beam-cli" --root "$project_root" mcp-config)"
-MCP_CONFIG_JSON="$mcp_config_json" EXPECTED_TOOLCHAIN="$project_toolchain" python3 - <<'PY'
-import json
-import os
-import sys
-from pathlib import Path
-
-payload = json.loads(os.environ["MCP_CONFIG_JSON"])
-expected_toolchain = os.environ["EXPECTED_TOOLCHAIN"]
-lean_cmd = payload.get("lean_cmd")
-lean_plugin = payload.get("lean_plugin")
-lean_lake_helper = payload.get("lean_lake_helper")
-if not isinstance(lean_cmd, str) or not lean_cmd:
-    print(f"mcp-config did not return a lean_cmd: {payload}", file=sys.stderr)
-    sys.exit(1)
-if not isinstance(lean_plugin, str) or not Path(lean_plugin).is_file():
-    print(f"mcp-config did not return an existing lean_plugin: {payload}", file=sys.stderr)
-    sys.exit(1)
-if not isinstance(lean_lake_helper, str) or not Path(lean_lake_helper).is_file():
-    print(f"mcp-config did not return an existing lean_lake_helper: {payload}", file=sys.stderr)
-    sys.exit(1)
-if payload.get("toolchain") != expected_toolchain:
-    print(f"mcp-config returned unexpected toolchain: {payload}", file=sys.stderr)
-    sys.exit(1)
-if not isinstance(payload.get("bundle_id"), str) or not payload["bundle_id"]:
-    print(f"mcp-config did not return a bundle_id: {payload}", file=sys.stderr)
-    sys.exit(1)
-PY
 
 mcp_smoke_out="$(mktemp "$tmp_root/install-mcp-smoke-out-XXXXXX")"
 mcp_smoke_err="$(mktemp "$tmp_root/install-mcp-smoke-err-XXXXXX")"
-if ! python3 - "$installed_mcp" "$project_root" >"$mcp_smoke_out" 2>"$mcp_smoke_err" <<'PY'
-import json
-import os
-import select
-import subprocess
-import sys
-import time
-from pathlib import Path
-
-SHUTDOWN_TIMEOUT_SECONDS = int(os.environ.get("BEAM_MCP_SMOKE_SHUTDOWN_TIMEOUT", "30"))
-server, project_root = sys.argv[1:]
-workspace = {"root": str(Path(project_root).resolve())}
-proc = subprocess.Popen(
-    [server],
-    stdin=subprocess.PIPE,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-    text=True,
-    encoding="utf-8",
-    bufsize=1,
-)
-
-def send(message):
-    proc.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
-    proc.stdin.flush()
-
-def recv(expected_id):
-    deadline = time.monotonic() + 25
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise RuntimeError(f"timed out waiting for MCP response id {expected_id}")
-        if proc.poll() is not None:
-            raise RuntimeError(f"lean-beam-mcp exited early with {proc.returncode}: {proc.stderr.read()}")
-        ready, _, _ = select.select([proc.stdout], [], [], remaining)
-        if not ready:
-            continue
-        line = proc.stdout.readline()
-        if line == "":
-            raise RuntimeError(f"lean-beam-mcp closed stdout before response id {expected_id}")
-        response = json.loads(line)
-        if response.get("id") != expected_id:
-            raise RuntimeError(f"expected response id {expected_id}, got {response}")
-        return response
-
-send({
-    "jsonrpc": "2.0",
-    "id": 1,
-    "method": "initialize",
-    "params": {
-        "protocolVersion": "2025-11-25",
-        "capabilities": {},
-        "clientInfo": {"name": "lean-beam-install-test", "version": "0"},
-    },
-})
-init = recv(1)
-if init.get("result", {}).get("protocolVersion") != "2025-11-25":
-    raise RuntimeError(f"unexpected initialize response: {init}")
-
-send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-send({
-    "jsonrpc": "2.0",
-    "id": 2,
-    "method": "tools/call",
-    "params": {"name": "lean_sync", "arguments": {"path": "PositionEmptyLine.lean", "workspace": workspace}},
-})
-sync = recv(2)
-result = sync.get("result")
-if not isinstance(result, dict) or result.get("isError") is True:
-    raise RuntimeError(f"expected lean_sync to succeed through installed MCP wrapper: {sync}")
-structured = result.get("structuredContent")
-if not isinstance(structured, dict) or not isinstance(structured.get("document_progress"), dict):
-    raise RuntimeError(f"lean_sync result missing structured document_progress: {sync}")
-progress = structured["document_progress"]
-updates = progress.get("updates")
-if not isinstance(updates, int) or isinstance(updates, bool) or updates < 0:
-    raise RuntimeError(f"lean_sync result has invalid document_progress updates: {progress}")
-done = progress.get("done")
-if not isinstance(done, bool):
-    raise RuntimeError(f"lean_sync result has invalid document_progress done: {progress}")
-if "line" in progress:
-    raise RuntimeError(f"lean_sync result should not expose document_progress line: {progress}")
-if "totalLines" in progress:
-    raise RuntimeError(f"lean_sync result should not expose document_progress totalLines: {progress}")
-range_end = progress.get("range_end_line")
-if range_end is not None and (
-    not isinstance(range_end, int) or isinstance(range_end, bool) or range_end < 1
-):
-    raise RuntimeError(f"lean_sync result has invalid document_progress range_end_line: {progress}")
-range_start = progress.get("range_start_line")
-if range_start is not None and (
-    not isinstance(range_start, int)
-    or isinstance(range_start, bool)
-    or range_start < 1
-    or (range_end is not None and range_start > range_end)
-):
-    raise RuntimeError(f"lean_sync result has invalid document_progress range_start_line: {progress}")
-
-proc.stdin.close()
-try:
-    code = proc.wait(timeout=SHUTDOWN_TIMEOUT_SECONDS)
-except subprocess.TimeoutExpired:
-    proc.kill()
-    proc.wait()
-    stderr = proc.stderr.read()
-    raise RuntimeError(
-        f"lean-beam-mcp did not exit within {SHUTDOWN_TIMEOUT_SECONDS}s after EOF: {stderr}"
-    )
-stderr = proc.stderr.read()
-if code != 0:
-    raise RuntimeError(f"lean-beam-mcp exited with code {code}: {stderr}")
-if stderr.strip():
-    raise RuntimeError(f"lean-beam-mcp wrote stderr: {stderr}")
-print(json.dumps({"ok": True, "progress": progress}, sort_keys=True))
-PY
+if ! python3 tests/lib/process_watchdog.py --timeout "${BEAM_MCP_SMOKE_WATCHDOG_SECONDS:-600}" -- \
+    python3 tests/lib/installed-mcp-smoke.py "$installed_mcp" "$project_root" >"$mcp_smoke_out" 2>"$mcp_smoke_err"
 then
   echo "expected installed MCP wrapper smoke to succeed" >&2
   cat "$mcp_smoke_out" >&2
@@ -1629,17 +1810,6 @@ fi
 remove_tmp_file "$mcp_smoke_out"
 remove_tmp_file "$mcp_smoke_err"
 
-mcp_self_check_out="$(cd "$project_root" && "$installed_mcp" --self-check PositionEmptyLine.lean)"
-if ! printf '%s\n' "$mcp_self_check_out" | grep -q 'Lean Beam MCP self-check passed'; then
-  echo "expected installed MCP self-check to report success" >&2
-  printf '%s\n' "$mcp_self_check_out" >&2
-  exit 1
-fi
-if ! printf '%s\n' "$mcp_self_check_out" | grep -q 'workspace: explicit root descriptor'; then
-  echo "expected installed MCP self-check to exercise an explicit workspace descriptor" >&2
-  printf '%s\n' "$mcp_self_check_out" >&2
-  exit 1
-fi
 if [ -d "$project_root/.beam" ]; then
   project_beam_mode="$(python3 -c 'import os, stat, sys; print(format(stat.S_IMODE(os.lstat(sys.argv[1]).st_mode), "o"))' "$project_root/.beam")"
   if [ "$project_beam_mode" != "700" ]; then
@@ -1648,58 +1818,64 @@ if [ -d "$project_root/.beam" ]; then
   fi
 fi
 
-unsupported_project_root="$tmp_root/external-project-unsupported"
-rsync -a --exclude='.beam/' tests/save_olean_project/ "$unsupported_project_root"/
-printf 'leanprover/lean4:v4.26.0\n' > "$unsupported_project_root/lean-toolchain"
+unavailable_project_root="$tmp_root/external-project-unavailable"
+rsync -a --exclude='.beam/' tests/save_olean_project/ "$unavailable_project_root"/
+unavailable_target="beam-test-unavailable-$(basename "$tmp_root")"
+printf '%s\n' "$unavailable_target" > "$unavailable_project_root/lean-toolchain"
+unavailable_shim="$tmp_root/unavailable-selector-bin"
+unavailable_probe_log="$tmp_root/unavailable-selector-probes"
+mkdir "$unavailable_shim"
+cat > "$unavailable_shim/elan" <<'SHPROBE'
+#!/bin/sh
+printf 'invoked\n' >> "$BEAM_TEST_ELAN_LOG"
+exit 99
+SHPROBE
+chmod +x "$unavailable_shim/elan"
 
-unsupported_doctor_out="$("$installed_lean_beam" --root "$unsupported_project_root" doctor)"
-if ! printf '%s\n' "$unsupported_doctor_out" | grep -q 'project toolchain admission: unsupported'; then
-  echo "expected doctor lean to report unsupported toolchains explicitly" >&2
-  printf '%s\n' "$unsupported_doctor_out" >&2
+unavailable_doctor_err="$tmp_root/unavailable-target-doctor.err"
+if env PATH="$unavailable_shim:$PATH" BEAM_TEST_ELAN_LOG="$unavailable_probe_log" \
+    "$installed_lean_beam" --root "$unavailable_project_root" doctor \
+    > /dev/null 2>"$unavailable_doctor_err"; then
+  echo "expected unavailable target lookup to fail" >&2
   exit 1
 fi
-if ! printf '%s\n' "$unsupported_doctor_out" | grep -q 'project toolchain accepted: false'; then
-  echo "expected doctor lean to reject unsupported toolchains explicitly" >&2
-  printf '%s\n' "$unsupported_doctor_out" >&2
-  exit 1
-fi
-if ! printf '%s\n' "$unsupported_doctor_out" | grep -q 'bundle toolchain fingerprint: (not resolved for rejected toolchain)'; then
-  echo "expected doctor lean not to fingerprint unsupported toolchains" >&2
-  printf '%s\n' "$unsupported_doctor_out" >&2
-  exit 1
-fi
+assert_contains_literal "$unavailable_doctor_err" "$unavailable_target"
+assert_contains_literal "$unavailable_doctor_err" 'unavailable locally'
+remove_tmp_file "$unavailable_doctor_err"
 
-unsupported_err="$(mktemp "$tmp_root/install-unsupported-toolchain-XXXXXX")"
-"$installed_lean_beam" --root "$unsupported_project_root" serve >"$unsupported_err" 2>&1 &
-unsupported_owner_pid="$!"
-if ! wait_for_exit "$unsupported_owner_pid" "unsupported-toolchain session owner" 120 0.1; then
-  kill -INT "$unsupported_owner_pid" 2>/dev/null || true
-  wait "$unsupported_owner_pid" 2>/dev/null || true
-  echo "expected installed wrapper owner admission to reject an unsupported toolchain promptly" >&2
-  cat "$unsupported_err" >&2
-  remove_tmp_file "$unsupported_err"
+unavailable_err="$(mktemp "$tmp_root/install-unavailable-target-XXXXXX")"
+env PATH="$unavailable_shim:$PATH" BEAM_TEST_ELAN_LOG="$unavailable_probe_log" \
+  "$installed_lean_beam" --root "$unavailable_project_root" serve >"$unavailable_err" 2>&1 &
+unavailable_owner_pid="$!"
+if ! wait_for_exit "$unavailable_owner_pid" "unavailable-target session owner" 120 0.1; then
+  kill -INT "$unavailable_owner_pid" 2>/dev/null || true
+  wait "$unavailable_owner_pid" 2>/dev/null || true
+  echo "expected installed wrapper owner admission to reject an unavailable target promptly" >&2
+  cat "$unavailable_err" >&2
+  remove_tmp_file "$unavailable_err"
   exit 1
 fi
-if wait "$unsupported_owner_pid"; then
-  echo "expected installed wrapper owner admission to reject an unsupported toolchain" >&2
-  cat "$unsupported_err" >&2
-  remove_tmp_file "$unsupported_err"
+if wait "$unavailable_owner_pid"; then
+  echo "expected installed wrapper owner admission to reject an unavailable target" >&2
+  cat "$unavailable_err" >&2
+  remove_tmp_file "$unavailable_err"
   exit 1
 fi
-if ! grep -q 'unsupported Lean toolchain: leanprover/lean4:v4.26.0' "$unsupported_err"; then
-  echo "expected unsupported toolchain failure to name the rejected toolchain" >&2
-  cat "$unsupported_err" >&2
-  remove_tmp_file "$unsupported_err"
+if ! grep -q "$unavailable_target" "$unavailable_err"; then
+  echo "expected unavailable target failure to name the rejected toolchain" >&2
+  cat "$unavailable_err" >&2
+  remove_tmp_file "$unavailable_err"
   exit 1
 fi
 # shellcheck disable=SC2016
-if ! grep -q 'run `lean-beam validated-toolchains` to list the validated toolchains' "$unsupported_err"; then
-  echo "expected unsupported toolchain failure to advertise the support registry command" >&2
-  cat "$unsupported_err" >&2
-  remove_tmp_file "$unsupported_err"
+if ! grep -q 'restore or link its exact Lean installation, then retry' "$unavailable_err"; then
+  echo "expected unavailable target failure to explain SDK recovery" >&2
+  cat "$unavailable_err" >&2
+  remove_tmp_file "$unavailable_err"
   exit 1
 fi
-remove_tmp_file "$unsupported_err"
+remove_tmp_file "$unavailable_err"
+assert_not_exists "$unavailable_probe_log"
 
 (
   cd "$project_root"
@@ -1709,26 +1885,34 @@ remove_tmp_file "$unsupported_err"
 
 start_installed_owner "$project_root" "installed-stale"
 
-stale_sync_err="$(mktemp "$tmp_root/install-stale-sync-XXXXXX")"
-if "$installed_lean_beam" --root "$project_root" sync SaveSmoke/A.lean >"$stale_sync_err" 2>&1; then
+stale_sync_out="$(mktemp "$tmp_root/install-stale-sync-out-XXXXXX")"
+stale_sync_err="$(mktemp "$tmp_root/install-stale-sync-err-XXXXXX")"
+if "$installed_lean_beam" --root "$project_root" sync SaveSmoke/A.lean >"$stale_sync_out" 2>"$stale_sync_err"; then
   echo "expected installed wrapper sync to fail on a stale imported target" >&2
+  cat "$stale_sync_out" >&2
   cat "$stale_sync_err" >&2
+  remove_tmp_file "$stale_sync_out"
   remove_tmp_file "$stale_sync_err"
   exit 1
 fi
-if ! grep -q '"code": "syncBarrierIncomplete"' "$stale_sync_err"; then
+if ! assert_cli_error_json "$stale_sync_out" syncBarrierIncomplete \
+    'Follow recovery_plan in order; stop if a step fails'; then
   echo "expected installed wrapper stale-import sync failure to expose syncBarrierIncomplete" >&2
+  cat "$stale_sync_out" >&2
   cat "$stale_sync_err" >&2
+  remove_tmp_file "$stale_sync_out"
   remove_tmp_file "$stale_sync_err"
   exit 1
 fi
-# shellcheck disable=SC2016
-if ! grep -q 'Run `lake build` or fix the upstream module first' "$stale_sync_err"; then
-  echo "expected installed wrapper stale-import sync failure to include a recovery hint" >&2
-  cat "$stale_sync_err" >&2
-  remove_tmp_file "$stale_sync_err"
-  exit 1
-fi
+python3 - "$stale_sync_out" <<'PYRECOVERY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    error = json.load(stream)["error"]
+assert error["data"]["recovery_plan"] == ['lean-beam refresh "SaveSmoke/A.lean"'], error
+assert "rebuild only after cleanup completes" in error["message"], error
+assert "fileProgress=" not in error["message"], error
+PYRECOVERY
+remove_tmp_file "$stale_sync_out"
 remove_tmp_file "$stale_sync_err"
 
 project_root_standalone="$tmp_root/external-project-standalone"
@@ -1743,29 +1927,30 @@ EOF
 start_installed_owner "$project_root_standalone" "installed-standalone"
 
 standalone_sync="$("$installed_lean_beam" --root "$project_root_standalone" sync StandaloneSaveSmoke.lean)"
-if ! printf '%s\n' "$standalone_sync" | python3 -c 'import json,sys; payload=json.load(sys.stdin); sys.exit(0 if payload.get("error") is None else 1)'; then
+if ! printf '%s\n' "$standalone_sync" | python3 -c 'import json,sys; payload=json.load(sys.stdin); sys.exit(0 if payload.get("ok") is True else 1)'; then
   echo "expected installed wrapper sync to succeed on a standalone file the daemon can open" >&2
   printf '%s\n' "$standalone_sync" >&2
   exit 1
 fi
 
-standalone_save_err="$(mktemp "$tmp_root/install-standalone-save-XXXXXX")"
-if "$installed_lean_beam" --root "$project_root_standalone" save StandaloneSaveSmoke.lean >"$standalone_save_err" 2>&1; then
+standalone_save_out="$(mktemp "$tmp_root/install-standalone-save-out-XXXXXX")"
+standalone_save_err="$(mktemp "$tmp_root/install-standalone-save-err-XXXXXX")"
+if "$installed_lean_beam" --root "$project_root_standalone" save StandaloneSaveSmoke.lean >"$standalone_save_out" 2>"$standalone_save_err"; then
   echo "expected installed wrapper save to reject a standalone file outside the Lake module graph" >&2
+  cat "$standalone_save_out" >&2
   cat "$standalone_save_err" >&2
+  remove_tmp_file "$standalone_save_out"
   remove_tmp_file "$standalone_save_err"
   exit 1
 fi
-if ! grep -q '"code": "saveTargetNotModule"' "$standalone_save_err"; then
+if ! assert_cli_error_json "$standalone_save_out" saveTargetNotModule \
+    'save only works for synced files that belong to the current Lake workspace package graph'; then
   echo "expected installed wrapper standalone save failure to expose saveTargetNotModule" >&2
+  cat "$standalone_save_out" >&2
   cat "$standalone_save_err" >&2
+  remove_tmp_file "$standalone_save_out"
   remove_tmp_file "$standalone_save_err"
   exit 1
 fi
-if ! grep -q 'save only works for synced files that belong to the current Lake workspace package graph' "$standalone_save_err"; then
-  echo "expected installed wrapper standalone save failure to explain the Lake module requirement" >&2
-  cat "$standalone_save_err" >&2
-  remove_tmp_file "$standalone_save_err"
-  exit 1
-fi
+remove_tmp_file "$standalone_save_out"
 remove_tmp_file "$standalone_save_err"
