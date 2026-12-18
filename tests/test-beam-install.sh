@@ -90,6 +90,20 @@ if ! printf '%s\n' ${validated_toolchains[@]+"${validated_toolchains[@]}"} | gre
 fi
 source_checkout="$tmp_root/source-checkout"
 
+# The defensive wrapper checks both operands of ln. Give all temporary Elan homes
+# one private copy per SDK so their links stay inside the validation directory.
+if [ -n "${BEAM_VALIDATION_ROOT:-}" ]; then
+  seed_home="$tmp_root/seed-elan"
+  mkdir -p "$seed_home/toolchains"
+  for selector in ${validated_toolchains[@]+"${validated_toolchains[@]}"}; do
+    if sdk="$(host_toolchain_dir_for "$selector")"; then
+      rsync -a --exclude='/lake/cache/' "$sdk/" "$seed_home/toolchains/$(basename "$sdk")/"
+    fi
+  done
+  host_elan_home="$seed_home"
+  export ELAN_HOME="$seed_home"
+fi
+
 assert_doctor_contains() {
   local label="$1"
   local output="$2"
@@ -532,7 +546,8 @@ bash = shutil.which("bash")
 runtime = Path(".lake/build/bin/beam-install-runtime").resolve()
 essential_bin = root / "agy-essential-bin"
 essential_bin.mkdir()
-for name in ("awk", "basename", "cat", "chmod", "cmp", "cp", "date", "dirname", "elan",
+# Guarded filesystem commands in validate-defensive.sh also need Bash on this restricted PATH.
+for name in ("awk", "basename", "bash", "cat", "chmod", "cmp", "cp", "date", "dirname", "elan",
              "env", "find", "grep", "ln", "mkdir", "mktemp", "mv", "readlink", "rm", "rmdir",
              "sed", "sha256sum", "shasum", "sort", "stat", "tr", "uname"):
     if tool := shutil.which(name):

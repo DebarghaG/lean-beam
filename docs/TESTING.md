@@ -23,6 +23,7 @@ not a checklist of additional commands to run after that suite:
 | Plugin requests, positions, cancellation, or handles | `bash tests/test-lsp.sh` |
 | A bundled distribution for any release or nightly SDK | `python3 tests/test-native-toolchain.py /path/to/SDK` |
 | Standalone admission for a particular Lean version | `bash tests/test-beam-toolchain-compat.sh TOOLCHAIN` |
+| Worker routing, shared sessions or pool deployments | [Worker pool tests](WORKER_POOL.md#tests) on Linux |
 | Maintainer workflow helpers | `bash tests/test-maintainer.sh` |
 
 `test-beam.sh` already runs the fast, slow, and installer suites. The slow suite owns the wrapper

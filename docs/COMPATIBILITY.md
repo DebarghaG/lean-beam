@@ -89,6 +89,11 @@ A Lean release line is the canonical `major.minor` family recorded in
   `scripts/install-mcp.sh`. Remove the adapter once the supported Codex client infers safe
   concurrency from MCP tool annotations or otherwise no longer requires the setting.
 - Documented real client requirements, when they name an owner and removal condition.
+- Pool clients and workers require Linux. The client uses inotify to detect file changes
+  and the selected Lean toolchain's `Std.Internal.UV.TCP` and `Std.Internal.UV.DNS` APIs. Workers
+  for the same project must use the same Lean and Beam runtime.
+  [Pool configuration](WORKER_POOL.md#run-locally) uses schema 3. To upgrade, create one
+  new configuration file by running `attach` once per project with the same new path.
 
 ## Change Rule
 

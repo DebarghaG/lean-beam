@@ -94,6 +94,22 @@ def loadWorkspaceForRoot (root : FilePath) (leanCmd : String) : IO WorkspaceLoad
   else
     throw <| IO.userError <| loadWorkspaceFailureMessage root messages
 
+/-- Lean derives a document's module from the first matching source directory.
+    A shared worker mirrors the package's source roots for each client. Its imports
+    still come from the prepared project on the unchanged LEAN_PATH. -/
+private def serverEnvVars (ws : Workspace) : IO (Array (String × Option String)) := do
+  let some roots ← IO.getEnv "BEAM_POOL_SHARED_ROOTS" | return ws.augmentedEnvVars
+  let some lake ← IO.getEnv "BEAM_POOL_SHARED_LAKE"
+    | throw <| IO.userError "shared worker is missing its Lake setup command"
+  let dirs := (System.SearchPath.parse roots).flatMap fun root =>
+    ws.root.leanLibs.toList.map fun lib => root / ws.root.config.srcDir / lib.config.srcDir
+  let paths : System.SearchPath := dirs.eraseDups ++ ws.augmentedLeanSrcPath
+  return ws.augmentedEnvVars.map fun (key, value) =>
+    match key with
+    | "LEAN_SRC_PATH" => (key, some paths.toString)
+    | "LAKE" => (key, some lake)
+    | _ => (key, value)
+
 /-- Helper-side Lake evaluation for its bound target; never selects a process strategy. -/
 def computeServerEnvironment
     (root : FilePath)
@@ -111,7 +127,7 @@ def computeServerEnvironment
   let (ws?, messages) ← loadWorkspaceWithConfig root lakeEnv relConfigFile configFile
   if let some ws := ws? then
     pure {
-      env := ws.augmentedEnvVars
+      env := ← serverEnvVars ws
       moreServerArgs := ws.root.moreGlobalServerArgs
     }
   else

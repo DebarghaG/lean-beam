@@ -131,6 +131,10 @@ The current public distribution path starts from a Lean Beam source checkout. To
 release, check out that tag first, then run the installer from the checkout root. After installation,
 run the installed commands from the Lean project you want to work on.
 
+For the experimental Linux [worker pool](WORKER_POOL.md), skip the upstream clone below.
+Install the same Counterpoint revision on clients and workers from a checkout that includes
+`scripts/beam-pool`.
+
 Obtain a checkout with:
 
 ```bash

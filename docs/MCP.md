@@ -188,6 +188,18 @@ the old Lean process is not sufficient to reload workspace configuration.
 Bundled selector changes to another alias of the same installation preserve documents and handles.
 Selecting another installation is rejected; use its matching MCP server for that workspace.
 
+### Worker pool
+
+Set `BEAM_LEAN_POOL_CONFIG` and `BEAM_POOL_TOKEN` in the MCP server's environment, then
+restart it. The [worker pool](WORKER_POOL.md) runs proof attempts for attached projects.
+Tool schemas stay the same and handles remain opaque. The broker checks document versions
+and rejects stale handles.
+
+By default the server suppresses replies to cancelled requests. Workers start the server with
+`--respond-to-cancellation` so they can release any handle returned after cancellation. Closing
+stdin discards pending replies to cancelled requests in either mode. See the
+[soft cancellation policy](STATUS.md#soft-cancellation).
+
 ## Transport Lifetime
 
 The `lean-beam-mcp` stdio process owns its optional in-process broker runtime. MCP clients do not

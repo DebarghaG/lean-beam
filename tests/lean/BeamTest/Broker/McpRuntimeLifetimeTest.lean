@@ -75,7 +75,8 @@ private def withCoordinator
     (test : (stdioPrivate% Beam.Mcp.Server.Coordinator) → IO.Ref (Array String) → IO Unit)
     (beforeWrite : IO Unit := pure ())
     (limits : Beam.Mcp.Admission.Limits := {})
-    (outputLimits : Beam.Mcp.StdioOutput.Limits := {}) : IO Unit := do
+    (outputLimits : Beam.Mcp.StdioOutput.Limits := {})
+    (respondToCancellation : Bool := false) : IO Unit := do
   let frames ← IO.mkRef (#[] : Array String)
   let writer ← Beam.Mcp.StdioOutput.start (limits := outputLimits) fun frame => do
     beforeWrite
@@ -83,7 +84,7 @@ private def withCoordinator
   let coordinator := (stdioPrivate% Beam.Mcp.Server.Coordinator.mk)
     (← ServerState.create)
     (← Std.Mutex.new ((stdioPrivate% Beam.Mcp.Server.RoutingState.mk) 1 {} {} none false {}))
-    writer limits
+    writer limits respondToCancellation
   try test coordinator frames
   finally
     writer.fail (IO.userError "coordinator fixture cleanup")
@@ -292,6 +293,23 @@ private def checkExecutionAdmissionLifetime : IO Unit := do
       entered.resolve ()
       let some _ ← IO.wait release.result?
         | throw <| IO.userError "fixture writer release was dropped")
+
+private def checkWorkerCancellationDelivery : IO Unit :=
+  withCoordinator (respondToCancellation := true) fun coordinator frames => do
+    let cancelled ← registerFixture coordinator "cancel"
+    (stdioPrivate% Beam.Mcp.Server.Coordinator.cancelRequest) coordinator (.string "cancel")
+    (stdioPrivate% Beam.Mcp.Server.Coordinator.finishRequest) coordinator cancelled (.str "terminal")
+    awaitDelivery cancelled
+    require "owned worker receives the settled result after an explicit cancellation"
+      ((← frames.get).size == 1)
+    let abandoned ← registerFixture coordinator "eof"
+    discard <| (stdioPrivate% Beam.Mcp.Server.Coordinator.beginClosing) coordinator
+    (stdioPrivate% Beam.Mcp.Server.Coordinator.finishRequest) coordinator abandoned (.str "abandoned")
+    let output := (stdioPrivate% Beam.Mcp.Server.InFlightRequest.output) abandoned
+    require "EOF releases a cancelled worker slot without waiting for delivery"
+      (← IO.hasFinished output.deliveryTask)
+    awaitDelivery abandoned
+    require "EOF does not publish an abandoned result" ((← frames.get).size == 1)
 
 private def checkDiagnosticOmissionProjection : IO Unit := do
   let result := Json.mkObj [("value", .num 42), ("_meta", Json.mkObj [("existing", .bool true)])]
@@ -910,6 +928,7 @@ def run : IO Unit := do
   checkUnrepresentableReplyIds
   checkReservedReplyBoundary
   checkExecutionAdmissionLifetime
+  checkWorkerCancellationDelivery
   checkDiagnosticOmissionProjection
   checkLiveExecutionFence
   checkQueuedEviction true

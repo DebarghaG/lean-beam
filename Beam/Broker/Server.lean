@@ -20,6 +20,7 @@ import Beam.Broker.Metrics
 import Beam.Broker.OpenDocs
 import Beam.Broker.Output
 import Beam.Broker.Pending
+import Beam.Broker.Pool
 import Beam.Broker.Protocol
 import Beam.Broker.Publication
 import Beam.Broker.Transport
@@ -75,6 +76,10 @@ structure Session where
   document stays tracked. Temporary with the import basis check (issue #370). -/
   publishedModules : Std.TreeMap String Nat := {}
   docs : Std.TreeMap String DocState := {}
+  /-- Opaque handles use a session-local number independent of the private document basis.
+      Only open documents that have retained a pool handle need an entry. -/
+  poolOpenings : Std.TreeMap DocumentUri Nat := {}
+  nextPoolOpening : Nat := 1
 
 structure SessionState where
   nextEpoch : Nat := 1
@@ -907,7 +912,7 @@ private def closeFile (session : Session) (uri : DocumentUri) : IO Session := do
   else
     let param := toJson ({ textDocument := { uri := uri } : DidCloseTextDocumentParams })
     let session ← sendNotificationJson session "textDocument/didClose" param
-    pure { session with docs := session.docs.erase uri }
+    pure { session with docs := session.docs.erase uri, poolOpenings := session.poolOpenings.erase uri }
 
 private def syncFileSnapshotDetailed
     (session : Session)
@@ -1620,6 +1625,7 @@ private def closeAndRequestStop
     requestStop transport
 
 private structure AdmittedDocument where
+  root : System.FilePath
   path : System.FilePath
   permit : DocumentAdmission.Permit
 
@@ -1718,7 +1724,7 @@ private def withDocumentAdmission (server : ServerRuntime) (req : WorkspaceReque
     | .error conflict => pure <| .error <| documentAdmissionFailure (sessionUri path) conflict
     | .ok (documents, permit) =>
       modify fun state => setWorkspace state req.workspaceId { workspace with documents }
-      pure <| .ok { req with document? := some { path, permit } }
+      pure <| .ok { req with document? := some { root, path, permit } }
   let req ← match admitted with
     | .error failure => return failure.toResponse
     | .ok req => pure req
@@ -2140,14 +2146,9 @@ private def finalizeSavedDoc
       let current ←
         if closeAfter then do
           uncertain.set true
-          sendNotificationJson current "textDocument/didClose" (toJson ({
-            textDocument := ({ uri := saved.document.uri : TextDocumentIdentifier })
-            : DidCloseTextDocumentParams
-          }))
+          closeFile current saved.document.uri
         else
           pure current
-      let current :=
-        if closeAfter then { current with docs := current.docs.erase saved.document.uri } else current
       updateSession current
       uncertain.set false
       pure .applied
@@ -2623,6 +2624,112 @@ private def runAtSetupProgressEmitter?
     if isLakeSetupFileProgressStreamDiagnostic diagnostic then
       emitDiagnostic diagnostic
 
+private def requestPoolBinding? (req : WorkspaceRequest) : HandlerM (Option Pool.Binding) := do
+  let document ← liftHandlerIO <| requireRequestDocument req
+  liftFailureIO <| Pool.bindingFor document.root
+
+private def preparePoolRequest
+    (server : ServerRuntime) (req : WorkspaceRequest) (binding : Pool.Binding)
+    (snapshot : FileSyncSnapshot) (expectedVersion : Nat)
+    (handle? : Option Handle := none) (position? : Option Lsp.Position := none) :
+    HandlerM DocumentRef := do
+  liftFailureIO <| Pool.checkPath binding snapshot.path
+  liftFailureIO <| server.withRequestSessionState req do
+    withSessionForSnapshot req.workspaceId snapshot (cancelRef? := req.cancelRef?)
+        (output? := req.output?) fun session => do
+      if let some handle := handle? then
+        if let .error failure := unwrapHandle session handle then
+          return .error failure.toResponseFailure
+      if let some error := (session.docs.get? snapshot.uri).bind (·.workerError?) then
+        return .error { error }
+      let session ← syncFileSnapshot session snapshot
+      updateSession session
+      let doc ← requireDocState session snapshot.uri
+      if doc.version != expectedVersion then
+        return .error <| documentVersionMismatchFailure expectedVersion doc.version snapshot.uri
+      if doc.rawSourceHash != snapshot.file.rawSourceHash then
+        return .error <| responseFailureFor .contentModified "source snapshot was superseded"
+      if let some position := position? then
+        if let .error message := doc.positionBounds.validate position then
+          return .error <| responseFailureFor .invalidParams message
+      return .ok (← DocumentRef.capture server session snapshot.uri req.cancelRef?)
+
+/-- Check the same accepted revision as local probes. Allocate a handle generation only
+    while the result still belongs to this document, under the same session lock. -/
+private def DocumentRef.validatePoolRequest
+    (document : DocumentRef) (retain : Bool := false) : HandlerM (Option Nat) := do
+  liftFailureIO <| ensureRequestNotCancelled document.cancelRef?
+  document.withCurrentDocument fun current => do
+    unless retain do return .ok none
+    if let some generation := current.poolOpenings.get? document.uri then
+      return .ok (some generation)
+    let generation := current.nextPoolOpening
+    updateSession { current with
+      poolOpenings := current.poolOpenings.insert document.uri generation
+      nextPoolOpening := generation + 1 }
+    return .ok (some generation)
+
+private def finishPoolProbe
+    (binding : Pool.Binding) (snapshot : FileSyncSnapshot) (prepared : DocumentRef)
+    (probe : Pool.ProbeResult) (storeHandle : Bool) : HandlerM Response := do
+  -- A stale or cancelled request still owns the worker's discarded handle.
+  let validation ← liftHandlerIO (prepared.validatePoolRequest (storeHandle && probe.handle?.isSome)).run
+  if !validation.isOk || !storeHandle then
+    if let some id := probe.handle? then
+      discard <| liftHandlerIO <| binding.release prepared.session.sessionToken id none 3000
+  let generation? ← requestArg validation
+  let wrapped? := match probe.handle?, generation? with
+    | some id, some documentGeneration =>
+      let handle : Pool.Handle := {
+        binding := binding.binding
+        path := snapshot.path.toString
+        version := prepared.version
+        documentGeneration
+        id
+      }
+      some (wrapHandle prepared.session (toJson handle))
+    | _, _ => none
+  return Response.success (probe.brokerJson wrapped?)
+
+private def handlePoolRunAt
+    (server : ServerRuntime) (req : WorkspaceRequest) (request : RunAtRequest)
+    (binding : Pool.Binding) : HandlerM Response := do
+  liftFailureIO <| ensureRequestNotCancelled req.cancelRef?
+  let snapshot ← liftFailureIO <| readRequestSyncSnapshot server req
+  let prepared ← preparePoolRequest server req binding snapshot request.version
+    (position? := some { line := request.line, character := request.character })
+  let path := Beam.pathRelativeToRootOrUri prepared.session.root snapshot.uri
+  let group := prepared.session.sessionToken
+  let revision ← liftFailureIO <| Pool.prepareProject binding group req.cancelRef?
+  discard prepared.validatePoolRequest
+  let probe ← liftFailureIO <| binding.runAt group revision path snapshot.text request req.cancelRef?
+  finishPoolProbe binding snapshot prepared probe (request.storeHandle?.getD false)
+
+private structure PoolContinuation where
+  binding : Pool.Binding
+  snapshot : FileSyncSnapshot
+  document : DocumentRef
+  id : String
+
+private def preparePoolContinuation
+    (server : ServerRuntime) (req : WorkspaceRequest) (outer : Handle) : HandlerM PoolContinuation := do
+  let some binding ← requestPoolBinding? req
+    | throw <| responseFailureFor .contentModified "pool binding is no longer configured"
+  let handle ← requestArg <| match fromJson? (α := Pool.Handle) outer.raw with
+    | .ok handle => .ok handle
+    | .error _ => .error <| responseFailureFor .invalidParams "invalid pool continuation handle"
+  unless handle.binding == binding.binding do
+    throw <| responseFailureFor .contentModified "pool binding changed"
+  liftFailureIO <| ensureRequestNotCancelled req.cancelRef?
+  let snapshot ← liftFailureIO <| readRequestSyncSnapshot server req
+  unless handle.path == snapshot.path.toString do
+    throw <| responseFailureFor .invalidParams "handle belongs to a different document"
+  let prepared ← preparePoolRequest server req binding snapshot handle.version (some outer)
+  unless prepared.session.poolOpenings.get? snapshot.uri == some handle.documentGeneration do
+    throw <| responseFailureFor .contentModified "handle belongs to a closed document"
+  discard prepared.validatePoolRequest
+  return { binding, snapshot, document := prepared, id := handle.id }
+
 private def handleRunAtOp
     (server : ServerRuntime)
     (req : WorkspaceRequest)
@@ -2630,6 +2737,8 @@ private def handleRunAtOp
     (emitProgress? : Option (SyncFileProgress → IO Unit) := none)
     (emitDiagnostic? : Option (StreamDiagnostic → IO Unit) := none) :
     HandlerM Response := do
+  if let some binding ← requestPoolBinding? req then
+    return ← handlePoolRunAt server req request binding
   let method := runAtMethod
   liftFailureIO <| ensureRequestNotCancelled req.cancelRef?
   let snapshot ← liftFailureIO <| readRequestSyncSnapshot server req
@@ -2864,6 +2973,11 @@ private def handleRunWithOp
     (request : RunWithRequest)
     (emitProgress? : Option (SyncFileProgress → IO Unit) := none) :
     HandlerM Response := do
+  if Pool.isHandle request.handle.raw then
+    let next ← preparePoolContinuation server req request.handle
+    let probe ← liftFailureIO <| next.binding.runWith next.document.session.sessionToken next.id
+      next.snapshot.text request req.cancelRef?
+    return ← finishPoolProbe next.binding next.snapshot next.document probe (request.storeHandle?.getD true)
   let method := runWithMethod
   liftFailureIO <| ensureRequestNotCancelled req.cancelRef?
   let snapshot ← liftFailureIO <|
@@ -2902,6 +3016,10 @@ private def handleReleaseOp
     (request : ReleaseRequest)
     (emitProgress? : Option (SyncFileProgress → IO Unit) := none) :
     HandlerM Response := do
+  if Pool.isHandle request.handle.raw then
+    let next ← preparePoolContinuation server req request.handle
+    let result ← liftFailureIO <| next.binding.release next.document.session.sessionToken next.id req.cancelRef?
+    return Response.success result
   let method := releaseMethod
   liftFailureIO <| ensureRequestNotCancelled req.cancelRef?
   let snapshot ← liftFailureIO <|

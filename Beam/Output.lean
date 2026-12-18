@@ -107,13 +107,91 @@ private def proofStateJson (proofState : Beam.LSP.Lib.ProofState) : Json := Json
   ("goals", Json.arr <| proofState.goals.map goalJson)
 ]
 
+-- A worker's MCP result already contains these public measurements. Use the same
+-- types to project local spans and to decode worker spans without rounding twice.
+private structure PublicSpan where
+  category : String
+  duration_ms : JsonNumber
+  tag? : Option String
+  deriving FromJson, ToJson, Inhabited
+
+private structure TimedSpan extends PublicSpan where
+  thread : Nat
+  start_ms : JsonNumber
+  parent? : Option Nat
+  range? : Option Lean.Lsp.Range
+  deriving FromJson, ToJson, Inhabited
+
+private structure SummarySpan extends PublicSpan where
+  span : Nat
+  label? : Option String
+  deriving FromJson, ToJson
+
+private structure TopSpan extends SummarySpan where
+  inner_span? : Option SummarySpan
+  deriving FromJson, ToJson
+
+private structure ProfileSummary where
+  top_spans : Array TopSpan
+  phase_spans : Array SummarySpan
+  collapsed_spans : Nat
+  omitted_from_top : Nat
+  deriving FromJson, ToJson
+
+private structure PublicProfile where
+  elapsed_ms : JsonNumber
+  initial_threshold_ms : Nat
+  summary : ProfileSummary
+  spans : Array TimedSpan
+  truncated : Bool
+  deriving FromJson, ToJson
+
+private def projectProfile (profile : Beam.LSP.RunAt.Profile.Result) : PublicProfile := Id.run do
+  -- Selection depends only on the unchanged span forest and timings, never rendered labels.
+  let selection := Beam.LSP.RunAt.Profile.select profile.spans
+  -- Round both endpoints on the same grid so displayed children stay inside their parents.
+  let tenths := fun (ns : Nat) => (ns + 50_000) / 100_000
+  let milliseconds := fun (ticks : Nat) => (⟨ticks, 1⟩ : JsonNumber)
+  let mut threads : Std.HashMap UInt64 Nat := {}
+  let mut spans : Array TimedSpan := #[]
+  for span in profile.spans do
+    let thread := threads.getD span.thread threads.size
+    threads := threads.insert span.thread thread
+    let start := tenths span.startNs
+    let stop := tenths span.stopNs
+    spans := spans.push {
+      category := span.category, duration_ms := milliseconds (stop - start)
+      tag? := if span.tag.isEmpty then none else some span.tag
+      thread, start_ms := milliseconds start, parent? := span.parent?, range? := span.range?
+    }
+  let entry := fun (index : Nat) (outerLabel? : Option String) =>
+    let label? := profile.spans[index]!.label?
+    { toPublicSpan := spans[index]!.toPublicSpan, span := index
+      label? := if outerLabel? == label? then none else label? : SummarySpan }
+  let chainEntry := fun (chain : Beam.LSP.RunAt.Profile.Chain) =>
+    -- Equal displayed text (possibly clipped) does not make the two measurements equivalent.
+    { toSummarySpan := entry chain.outer none
+      inner_span? := if chain.inner == chain.outer then none else
+        some (entry chain.inner profile.spans[chain.outer]!.label?) : TopSpan }
+  return {
+    elapsed_ms := milliseconds (tenths profile.elapsedNs)
+    initial_threshold_ms := profile.initialThresholdMs
+    summary := {
+      top_spans := selection.top.map chainEntry
+      phase_spans := selection.phases.map (entry · none)
+      collapsed_spans := selection.represented - selection.top.size
+      omitted_from_top := profile.spans.size - selection.represented
+    }
+    spans, truncated := profile.truncated
+  }
+
 private structure RunAtBrokerResult where
   success : Bool := true
   messages : Array Beam.LSP.RunAt.Message := #[]
   traces : Array String := #[]
   handle? : Option Beam.Broker.Handle := none
   proofState? : Option Beam.LSP.Lib.ProofState := none
-  profile? : Option Beam.LSP.RunAt.Profile.Result := none
+  profile? : Option PublicProfile := none
 
 private def optionalField? [FromJson α] (json : Json) (name : String) : Except String (Option α) := do
   match json.getObjVal? name with
@@ -125,13 +203,19 @@ private def optionalField? [FromJson α] (json : Json) (name : String) : Except 
 
 private instance : FromJson RunAtBrokerResult where
   fromJson? json := do
-    requireOnlyJsonFields "runAt result" #["success", "messages", "traces", "handle", "proofState", "profile"] json
+    requireOnlyJsonFields "runAt result"
+      #["success", "messages", "traces", "handle", "proofState", "profile", "poolProfile"] json
     let success ← json.getObjValAs? Bool "success"
     let messages ← json.getObjValAs? (Array Beam.LSP.RunAt.Message) "messages"
     let traces ← json.getObjValAs? (Array String) "traces"
     let handle? ← optionalField? (α := Beam.Broker.Handle) json "handle"
     let proofState? ← optionalField? (α := Beam.LSP.Lib.ProofState) json "proofState"
-    let profile? ← optionalField? (α := Beam.LSP.RunAt.Profile.Result) json "profile"
+    let localProfile? ← optionalField? (α := Beam.LSP.RunAt.Profile.Result) json "profile"
+    let poolProfile? ← optionalField? (α := PublicProfile) json "poolProfile"
+    let profile? ← match localProfile?, poolProfile? with
+      | some _, some _ => throw "runAt result contains both raw and projected profiles"
+      | some profile, none => pure (some (projectProfile profile))
+      | none, profile? => pure profile?
     pure {
       success
       messages
@@ -140,49 +224,6 @@ private instance : FromJson RunAtBrokerResult where
       proofState?
       profile?
     }
-
-private def profileJson (profile : Beam.LSP.RunAt.Profile.Result) : Json := Id.run do
-  -- Selection depends only on the unchanged span forest and timings, never rendered labels.
-  -- Reusing the pure selector avoids storing a second, potentially stale summary in Result.
-  let selection := Beam.LSP.RunAt.Profile.select profile.spans
-  -- Round both endpoints on the same grid so displayed children stay inside their parents.
-  let tenths := fun (ns : Nat) => (ns + 50_000) / 100_000
-  let milliseconds := fun (ticks : Nat) => Json.num ⟨ticks, 1⟩
-  let mut threads : Std.HashMap UInt64 Nat := {}
-  let mut raw := #[]
-  let mut common := #[]
-  for span in profile.spans do
-    let thread := threads.getD span.thread threads.size
-    threads := threads.insert span.thread thread
-    let start := tenths span.startNs
-    let stop := tenths span.stopNs
-    let fields := [("category", toJson span.category), ("duration_ms", milliseconds (stop - start))] ++
-      (if span.tag.isEmpty then [] else [("tag", toJson span.tag)])
-    common := common.push fields
-    raw := raw.push <| Json.mkObj <| fields ++ [("thread", toJson thread), ("start_ms", milliseconds start)] ++
-      (match span.parent? with | some parent => [("parent", toJson parent)] | none => []) ++
-      (match span.range? with | some range => [("range", toJson range)] | none => [])
-  let fields := fun index (outerLabel? : Option String) =>
-    let span := profile.spans[index]!
-    [("span", toJson index)] ++ common[index]! ++
-      (match span.label? with
-      | some label => if outerLabel? == some label then [] else [("label", toJson label)]
-      | none => [])
-  let entry := fun index => Json.mkObj (fields index none)
-  let chainEntry := fun (chain : Beam.LSP.RunAt.Profile.Chain) => Json.mkObj <| fields chain.outer none ++
-    -- Equal displayed text (possibly clipped) does not make the two measurements equivalent.
-    if chain.inner == chain.outer then [] else
-      [("inner_span", Json.mkObj <| fields chain.inner profile.spans[chain.outer]!.label?)]
-  return Json.mkObj [
-    ("elapsed_ms", milliseconds (tenths profile.elapsedNs)), ("initial_threshold_ms", toJson profile.initialThresholdMs),
-    ("summary", Json.mkObj [
-      ("top_spans", Json.arr <| selection.top.map chainEntry),
-      ("phase_spans", Json.arr <| selection.phases.map entry),
-      ("collapsed_spans", toJson (selection.represented - selection.top.size)),
-      ("omitted_from_top", toJson (profile.spans.size - selection.represented))]),
-    ("spans", Json.arr raw),
-    ("truncated", toJson profile.truncated)
-  ]
 
 private def runAtResultJson (result : RunAtBrokerResult) : Json := Json.mkObj <|
   [
@@ -194,7 +235,7 @@ private def runAtResultJson (result : RunAtBrokerResult) : Json := Json.mkObj <|
   | some proofState => [("proof_state", proofStateJson proofState)]
   | none => []) ++
   (match result.profile? with
-  | some profile => [("profile", profileJson profile)]
+  | some profile => [("profile", toJson profile)]
   | none => []) ++
   (match result.handle? with
   | some handle => [("next_handle", toJson handle)]

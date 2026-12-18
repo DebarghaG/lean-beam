@@ -131,6 +131,7 @@ private def buildNativeObject (pkg : Package) (name : String) : FetchM (Job File
 
 target beamControlDirObj (pkg) : FilePath := buildNativeObject pkg "control_dir"
 target beamProcessJobObj (pkg) : FilePath := buildNativeObject pkg "process_job"
+target beamPoolWatchObj (pkg) : FilePath := buildNativeObject pkg "pool_watch"
 
 lean_lib Beam.LSP where
   globs := #[.andSubmodules `Beam.LSP]
@@ -149,7 +150,7 @@ target beamInstallerPolicy (pkg) : Unit := do
 lean_lib Beam where
   defaultFacets := #[`shared]
   extraDepTargets := #[`beamInstallerPolicy]
-  moreLinkObjs := #[beamControlDirObj, beamProcessJobObj]
+  moreLinkObjs := #[beamControlDirObj, beamProcessJobObj, beamPoolWatchObj]
 
 lean_lib BeamTest where
   srcDir := "tests/lean"

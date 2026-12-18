@@ -866,6 +866,18 @@ private def checkCrossSurfaceResultParity : IO Unit := do
   require "CLI/MCP profile parity" (cliProfile == mcpProfile)
   requireJsonBool "profiled semantic failure" "success" false cliProfile
   let profile ← requireObjVal "profiled result" "profile" cliProfile
+  -- A worker has already selected spans and rounded the public times. The broker must
+  -- neither reselect the summary nor treat its millisecond fields as raw nanoseconds.
+  let remote := (toJson { profiledResult with profile? := none }).setObjVal! "poolProfile" profile
+  let remoteProfile ← expectToolOk "pooled profile" <| Beam.Mcp.normalizeBrokerResponse
+    (.leanOperation .runWith) (.success remote)
+  require "pooled profile survives the broker" (remoteProfile == mcpProfile)
+  let duplicate := (toJson profiledResult).setObjVal! "poolProfile" profile
+  discard <| expectToolError "ambiguous profile" "invalidResult" <|
+    Beam.Mcp.normalizeBrokerResponse (.leanOperation .runWith) (.success duplicate)
+  discard <| expectToolError "malformed pool profile" "invalidResult" <|
+    Beam.Mcp.normalizeBrokerResponse (.leanOperation .runAt)
+      (.success (remote.setObjVal! "poolProfile" (Json.mkObj [])))
   requireFieldAbsent "public profile" "elapsedNs" profile
   requireFieldAbsent "public profile" "thresholdMs" profile
   requireFieldAbsent "public profile" "initialThresholdMs" profile

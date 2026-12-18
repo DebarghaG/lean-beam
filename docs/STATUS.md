@@ -12,6 +12,11 @@ This page summarizes current capabilities and limitations. Pre-stable compatibil
 in [Compatibility Policy](COMPATIBILITY.md). Exact tool and checkpoint contracts live in
 [MCP](MCP.md) and [Sync and diagnostics](SYNC_AND_DIAGNOSTICS.md).
 
+The experimental [Counterpoint worker pool](WORKER_POOL.md) runs proof attempts on Linux.
+Sync, navigation and save stay local. Workers receive edits and saved modules in private
+workspaces by default. Scaling is manual. The single gateway has no failover. Restarting it
+invalidates all handles. Removing one worker invalidates only that worker's handles.
+
 ## Current Scope
 
 ### Core Lean Surface

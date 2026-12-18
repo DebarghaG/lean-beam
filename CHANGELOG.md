@@ -21,6 +21,9 @@ This project keeps a lightweight, reverse-chronological changelog. Dates use `YY
 
 ### Added
 
+- Add the [Counterpoint worker pool](docs/WORKER_POOL.md) for running proof attempts in
+  parallel on Linux. Each client gets a private workspace by default. Clients working on
+  independent files can share a Lean server (@DebarghaG, @ben072292).
 - Antigravity (`agy`) skill installation, MCP registration (`--agy`, `--agy-mcp`,
   `--agy-home`, `BEAM_AGY_HOME`), and `lean-beam doctor clients agy` inspection.
   Registration updates `mcp_config.json` atomically, preserves user settings, refuses

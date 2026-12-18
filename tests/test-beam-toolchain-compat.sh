@@ -461,3 +461,12 @@ run_step "recorded target membership for $toolchain" run_target_membership_check
 run_step "save trace reader $toolchain" run_save_trace_reader
 run_step "module artifact replay $toolchain" run_module_artifact_compat
 run_step "stale diagnostic wording $toolchain" run_stale_diagnostic_compat
+if [ "$(uname -s)" = Linux ]; then
+  # Exercise both private continuations and shared Lake setup with the exact
+  # installation just constructed for this matrix entry.
+  run_step "worker pool $toolchain" env "HOME=$tmp_env_root/home" "ELAN_HOME=$host_elan_home" \
+    "BEAM_TEST_INSTALLATION=$tmp_bundle_dir/install-root/current" "BEAM_TEST_TOOLCHAIN=$toolchain" \
+    python3 tests/lib/process_watchdog.py --timeout 180 -- python3 tests/test-beam-pool-integration.py \
+    IntegrationTest.test_profile_survives_pool_and_requires_profiled_continuations \
+    SharedIntegrationTest.test_new_module_uses_its_library_options_and_source_root
+fi

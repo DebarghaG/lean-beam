@@ -14,4 +14,6 @@
 .beam/
 __pycache__/
 *.pyc
+.env
+.env.*
 /tests/save_olean_project/lake-manifest.json
